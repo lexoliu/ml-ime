@@ -41,6 +41,8 @@ final class Driver {
     private let keyWaitCapMs: Int
     /// Per-record wall budget; exceeding it writes a failure line.
     private let recordTimeoutMs: Int
+    /// Minimum wait (ms) for cloud candidates to settle before accepting.
+    private let cloudWaitMs: Int
     /// Whether the engine's candidate panel exposes candidates through the
     /// accessibility tree. When false the panel is read through the window
     /// server instead: its presence near the client window is the signal.
@@ -57,7 +59,7 @@ final class Driver {
         engine: String, evalSet: URL, out outURL: URL, textView: NSTextView,
         watchPids: Set<pid_t>, bundleHints: [String], sourceID: String,
         clientBounds: CGRect, keyWaitCapMs: Int, recordTimeoutMs: Int,
-        slice: String, panelHasAxText: Bool
+        cloudWaitMs: Int, slice: String, panelHasAxText: Bool
     ) throws {
         self.engine = engine
         self.textView = textView
@@ -67,6 +69,7 @@ final class Driver {
         self.clientBounds = clientBounds
         self.keyWaitCapMs = keyWaitCapMs
         self.recordTimeoutMs = recordTimeoutMs
+        self.cloudWaitMs = cloudWaitMs
         self.slice = slice
         self.panelHasAxText = panelHasAxText
 
@@ -147,6 +150,7 @@ final class Driver {
             "type": "meta",
             "engine": engine,
             "slice": slice,
+            "cloud_wait_ms": cloudWaitMs,
             "input_source_id": sourceID,
             "macos": ProcessInfo.processInfo.operatingSystemVersionString,
             "started": ISO8601DateFormatter().string(from: Date()),
@@ -193,6 +197,9 @@ final class Driver {
         var sawWindow = false
         var firstPage: [String] = []
         var presses = 0
+        var chunkCommits = 0
+        var pendingKeysInChunk = 0
+        let maxPresses = row.pinyin.count + 16
         var error: String?
 
         typing: do {
@@ -211,46 +218,58 @@ final class Driver {
                 let before = viewState()
                 post(code)
                 waitStateChange(since: before, timeoutMs: keyWaitCapMs, deadline: deadline)
+                let after = viewState()
+                if after == before && before.markedLength > 0 && pendingKeysInChunk >= 50 {
+                    // The engine's composition buffer refused the keystroke
+                    // (Sogou and Baidu cap at 64 bytes; threshold 50 gives
+                    // headroom for slightly shorter caps without tripping on
+                    // ordinary keys). Capture the first page if not yet seen,
+                    // commit the full chunk with Space, then re-post this key.
+                    if !settleCandidates(
+                        deadline: deadline, sawWindow: &sawWindow, firstPage: &firstPage,
+                        captureFirstPage: firstPage.isEmpty)
+                    {
+                        error = "timed out after \(recordTimeoutMs) ms before chunk commit"
+                        break typing
+                    }
+                    if !acceptComposition(
+                        maxPresses: maxPresses, deadline: deadline,
+                        presses: &presses, error: &error)
+                    {
+                        break typing
+                    }
+                    chunkCommits += 1
+                    pendingKeysInChunk = 0
+
+                    if Date() > deadline {
+                        error = "timed out after \(recordTimeoutMs) ms while re-posting key"
+                        break typing
+                    }
+                    let freshBefore = viewState()
+                    post(code)
+                    waitStateChange(
+                        since: freshBefore, timeoutMs: keyWaitCapMs, deadline: deadline)
+                    pendingKeysInChunk = 1
+                } else {
+                    pendingKeysInChunk += 1
+                }
             }
 
-            // The engine's process may only have spawned once typing began
-            // (SCIM starts lazily), so refresh the watch set before polling.
-            refreshWatchPids()
-            let remaining = Int(deadline.timeIntervalSinceNow * 1000)
-            if remaining <= 0 {
+            // Wait cleanly for the candidate window (and cloud candidates) to
+            // settle before entering the Space accept loop.
+            if !settleCandidates(
+                deadline: deadline, sawWindow: &sawWindow, firstPage: &firstPage,
+                captureFirstPage: firstPage.isEmpty)
+            {
                 error = "timed out after \(recordTimeoutMs) ms before candidates"
                 break typing
-            }
-            if panelHasAxText {
-                if let page = waitForCandidates(timeoutMs: min(1500, remaining)) {
-                    sawWindow = true
-                    firstPage = page
-                } else {
-                    sawWindow = CandidateWindow.present(
-                        watchPids: watchPids, near: clientBounds)
-                }
-            } else {
-                // The panel exposes no accessibility text (Baidu draws it
-                // custom): waiting for AX strings always burns the whole
-                // cap, so readiness is the panel's window-server presence
-                // near the client window instead.
-                sawWindow = waitForPanel(timeoutMs: min(1500, remaining))
             }
 
             // Accept the first candidate until nothing is composing. A user
             // gets the same by pressing space.
-            let maxPresses = row.pinyin.count + 16
-            while presses < maxPresses {
-                let state = viewState()
-                guard state.markedLength > 0 else { break }
-                if Date() > deadline {
-                    error = "timed out after \(recordTimeoutMs) ms while accepting"
-                    break
-                }
-                post(CGKeyCode(0x31))  // space
-                presses += 1
-                waitStateChange(since: state, timeoutMs: 500, deadline: deadline)
-            }
+            _ = acceptComposition(
+                maxPresses: maxPresses, deadline: deadline,
+                presses: &presses, error: &error)
         }
 
         // Escape drops any remainder and dismisses the panel; the view may
@@ -281,6 +300,7 @@ final class Driver {
             "wall_ms": Int(Date().timeIntervalSince(start) * 1000),
             "candidate_window": sawWindow,
             "space_presses": presses,
+            "chunk_commits": chunkCommits,
         ]
         if let error {
             result["failed"] = true
@@ -289,18 +309,101 @@ final class Driver {
         return result
     }
 
-    /// Poll until a candidate window's strings stop changing, or the timeout.
-    /// Returns the settled page, normalized.
-    private func waitForCandidates(timeoutMs: Int) -> [String]? {
-        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+    /// Wait for the candidate panel (and any cloud candidates) to settle,
+    /// updating `sawWindow` and capturing `firstPage` when requested.
+    /// Returns false if the record deadline has already expired.
+    private func settleCandidates(
+        deadline: Date,
+        sawWindow: inout Bool,
+        firstPage: inout [String],
+        captureFirstPage: Bool
+    ) -> Bool {
+        // The engine's process may only have spawned once typing began
+        // (SCIM starts lazily), so refresh the watch set before polling.
+        refreshWatchPids()
+        let remaining = Int(deadline.timeIntervalSinceNow * 1000)
+        if remaining <= 0 { return false }
+        // At least 1800 ms, or cloudWaitMs + 900 ms headroom for cloud
+        // responses to arrive and stabilize, clamped to the record budget.
+        let budget = min(remaining, max(1800, cloudWaitMs + 900))
+        if panelHasAxText {
+            if let page = waitForCandidates(timeoutMs: budget, minWaitMs: cloudWaitMs) {
+                sawWindow = true
+                if captureFirstPage && firstPage.isEmpty {
+                    firstPage = page
+                }
+            } else if CandidateWindow.present(watchPids: watchPids, near: clientBounds) {
+                sawWindow = true
+            }
+        } else {
+            // The panel exposes no accessibility text (Baidu draws it custom):
+            // waiting for AX strings always burns the whole cap, so readiness
+            // is the panel's window-server presence near the client window,
+            // held for at least `cloudWaitMs` so cloud candidates can settle.
+            if waitForPanel(timeoutMs: budget, minWaitMs: cloudWaitMs) {
+                sawWindow = true
+            }
+        }
+        return true
+    }
+
+    /// Accept the default candidate via Space until the composition is empty.
+    /// After each Space press, wait for the view state to change before
+    /// re-checking `markedLength` so follow-up commits do not race ahead.
+    private func acceptComposition(
+        maxPresses: Int,
+        deadline: Date,
+        presses: inout Int,
+        error: inout String?
+    ) -> Bool {
+        var lastState: ViewState?
+        var localPresses = 0
+        while presses < maxPresses {
+            if localPresses > 0, let previous = lastState {
+                waitStateChange(since: previous, timeoutMs: 500, deadline: deadline)
+            }
+            let state = viewState()
+            guard state.markedLength > 0 else { return true }
+            if Date() > deadline {
+                error = "timed out after \(recordTimeoutMs) ms while accepting"
+                return false
+            }
+            lastState = state
+            post(CGKeyCode(0x31))  // space
+            presses += 1
+            localPresses += 1
+        }
+        if let previous = lastState {
+            waitStateChange(since: previous, timeoutMs: 500, deadline: deadline)
+        }
+        if viewState().markedLength > 0 {
+            error = "exceeded \(maxPresses) space presses while accepting"
+            return false
+        }
+        return true
+    }
+
+    /// Poll every 30 ms until the candidate window's normalized strings stop
+    /// changing for 3 consecutive polls and `minWaitMs` has elapsed (giving
+    /// cloud candidates time to arrive and mutate the panel), or until
+    /// `timeoutMs` is reached.
+    private func waitForCandidates(timeoutMs: Int, minWaitMs: Int) -> [String]? {
+        let start = Date()
+        let deadline = start.addingTimeInterval(Double(timeoutMs) / 1000)
+        let minDeadline = start.addingTimeInterval(Double(minWaitMs) / 1000)
         var last: [String]?
         var stable = 0
         while Date() < deadline {
             if let raw = CandidateWindow.read(watchPids: watchPids) {
                 let page = CandidateWindow.normalize(raw)
-                stable = page == last ? stable + 1 : 0
-                last = page
-                if stable >= 2 { return page }
+                if !page.isEmpty {
+                    stable = page == last ? stable + 1 : 0
+                    last = page
+                    if stable >= 3 && Date() >= minDeadline { return page }
+                } else {
+                    last = nil
+                    stable = 0
+                }
             } else {
                 last = nil
                 stable = 0
@@ -312,17 +415,25 @@ final class Driver {
 
     /// Poll until the candidate panel is on screen near the client window —
     /// the readiness signal for an engine whose panel has no accessibility
-    /// text. Like `waitForCandidates`, it needs a couple of consecutive
-    /// sightings so a flickering window is not mistaken for the panel.
-    private func waitForPanel(timeoutMs: Int) -> Bool {
+    /// text. Once the panel appears, wait at least `minWaitMs` before
+    /// returning so cloud candidates can settle prior to pressing Space.
+    private func waitForPanel(timeoutMs: Int, minWaitMs: Int) -> Bool {
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
         var seen = 0
+        var firstSeenAt: Date?
         while Date() < deadline {
             if CandidateWindow.present(watchPids: watchPids, near: clientBounds) {
                 seen += 1
-                if seen >= 2 { return true }
+                if firstSeenAt == nil { firstSeenAt = Date() }
+                if seen >= 2,
+                    let appeared = firstSeenAt,
+                    Date() >= appeared.addingTimeInterval(Double(minWaitMs) / 1000)
+                {
+                    return true
+                }
             } else {
                 seen = 0
+                firstSeenAt = nil
             }
             usleep(30_000)
         }
@@ -361,11 +472,11 @@ final class Driver {
         }
     }
 
-    /// What the polling waits compare against: the view's text length and
-    /// the marked (composing) range. Either one changing means the engine
-    /// reacted to the keystroke.
+    /// What the polling waits compare against: the view's text and the marked
+    /// (composing) range. Checking text content as well as the marked range
+    /// catches in-place replacements whose character count does not change.
     private struct ViewState: Equatable {
-        var textLength: Int
+        var text: String
         var markedLocation: Int
         var markedLength: Int
     }
@@ -375,7 +486,7 @@ final class Driver {
         return DispatchQueue.main.sync {
             let marked = view.markedRange()
             return ViewState(
-                textLength: view.string.count,
+                text: view.string,
                 markedLocation: marked.location == NSNotFound ? -1 : marked.location,
                 markedLength: marked.location == NSNotFound ? 0 : marked.length)
         }
@@ -403,7 +514,7 @@ final class Driver {
         let deadline = Date().addingTimeInterval(0.5)
         while Date() < deadline {
             let state = viewState()
-            if state.textLength == 0, state.markedLength == 0 { return }
+            if state.text.isEmpty, state.markedLength == 0 { return }
             usleep(10_000)
         }
     }
