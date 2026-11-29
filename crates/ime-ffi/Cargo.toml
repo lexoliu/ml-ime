@@ -1,0 +1,24 @@
+[package]
+name = "ime-ffi"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+ime-session.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+ime-decode.workspace = true
+ime-neural.workspace = true
+ime-pinyin.workspace = true
+
+[lints]
+workspace = true

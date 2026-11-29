@@ -337,6 +337,12 @@ impl<E: Engine> Session<E> {
         self.typed.len()
     }
 
+    /// The pending keystroke string (`a-z` and `'`), not yet consumed by a commit.
+    #[must_use]
+    pub fn typed(&self) -> &str {
+        &self.typed
+    }
+
     /// The engine the session decodes through — the way to its stats.
     #[must_use]
     pub const fn engine(&self) -> &E {

@@ -19,8 +19,8 @@
 
 use crate::{Bounded, Engine, Pending, Placed, Sentence};
 use ime_decode::{
-    KeyHypothesis, KeyLogProbs, KeyLogProbsError, KeySearchOptions, KeySearchStats, KeyTransition,
-    PrefixId, PrefixTrie, key_search,
+    KeyArcLexicon, KeyHypothesis, KeyLogProbs, KeyLogProbsError, KeySearchOptions, KeySearchStats,
+    KeyTransition, PrefixId, PrefixTrie, key_search,
 };
 use ime_neural::keys::{KeyModel, PlanError, TREE_BUCKETS, plan};
 use ime_pinyin::{EmitId, Legality, LegalityOptions};
@@ -260,6 +260,7 @@ fn closure_size(prefixes: &[Prefix]) -> usize {
 pub struct KeyEngine<'a, M> {
     model: M,
     legality: &'a Legality,
+    arcs: Option<&'a KeyArcLexicon>,
     options: KeyEngineOptions,
     /// The queried prefixes per pending length.
     asked: Asked,
@@ -276,11 +277,19 @@ impl<'a, M: KeyModel> KeyEngine<'a, M> {
         Self {
             model,
             legality,
+            arcs: None,
             options,
             asked: Asked::default(),
             log_probs: Vec::new(),
             last: KeystrokeStats::default(),
         }
+    }
+
+    /// Attach a curated word-arc lexicon (#282) for initial-typed multi-character entries.
+    #[must_use]
+    pub const fn with_arcs(mut self, arcs: &'a KeyArcLexicon) -> Self {
+        self.arcs = Some(arcs);
+        self
     }
 
     /// The model the engine runs.
@@ -391,12 +400,15 @@ impl<M: KeyModel> Engine for KeyEngine<'_, M> {
         rows.stats.speculative_rows = rows.rows.len();
         let mut search_options = self.options.search;
         search_options.score_eos |= rows.model.score_eos();
+        let word_arcs = self
+            .arcs
+            .map_or_else(Vec::new, |lexicon| lexicon.arcs(&lattice, letters));
         let mut search = KeySearchStats::default();
         let tick = Instant::now();
         let found = key_search(
             &lattice,
             &log_probs,
-            &[],
+            &word_arcs,
             &mut rows,
             &search_options,
             &mut search,

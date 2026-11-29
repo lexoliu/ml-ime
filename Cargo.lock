@@ -1873,6 +1873,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ime-ffi"
+version = "0.1.0"
+dependencies = [
+ "ime-decode",
+ "ime-neural",
+ "ime-pinyin",
+ "ime-session",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ime-fixtures"
 version = "0.1.0"
 dependencies = [
