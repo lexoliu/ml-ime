@@ -2767,10 +2767,19 @@ def train_teacher(
     log_every: int = typer.Option(10, "--log-every"),
     typos: bool = typer.Option(True, "--typos/--no-typos"),
     typo_table: Path = typer.Option(None, "--typo-table"),
+    syllables: Path = typer.Option(None, "--syllables"),
     unit_initials: float = UNIT_INITIALS,
     unit_lexicon: Path = UNIT_LEXICON,
     context_dropout: float = typer.Option(0.30, "--context-dropout"),
     train_shard: list[str] = TRAIN_SHARD,
+    held_out_shard: list[str] = HELD_OUT_SHARD,
+    skip_shards: int = typer.Option(
+        0,
+        "--skip-shards",
+        help=(
+            "Skip the first N interleaved training shards in O(1), e.g. to continue past S4 (#361)"
+        ),
+    ),
     resume: Path = typer.Option(None, "--resume", help="Checkpoint to resume mid-schedule from"),
     init_from: Path = typer.Option(
         None, "--init-from", help="Parent stage checkpoint to initialise adapter weights from"
@@ -2779,17 +2788,20 @@ def train_teacher(
     seed: int = SEED,
     verbose: bool = VERBOSE,
 ) -> None:
-    """Fine-tune the Phase 2 Qwen3.8-27B LoRA teacher (#191, #326)."""
+    """Fine-tune the Phase 2/3 Qwen3.8-27B LoRA teacher (#191, #326, #361)."""
     configure(verbose)
     import torch
 
     from mlime.data.corpus import default_char_table
     from mlime.train.teacher import (
+        DEFAULT_HELD_OUT_SHARDS,
+        TeacherStreamState,
         TeacherTrainConfig,
         corpus_teacher_stream,
         load_student_lexicon,
         load_teacher,
         recorded_teacher_characters,
+        recorded_teacher_stream_state,
         train_teacher_loop,
     )
 
@@ -2817,22 +2829,36 @@ def train_teacher(
         gradient_checkpointing=device.type == "cuda",
     )
     skip = 0
+    start_cursor: TeacherStreamState | None = None
     if resume is not None and resume.is_file():
-        ckpt = torch.load(resume, map_location="cpu", weights_only=False)
-        skip = int(ckpt.get("step", 0)) * batch_size * accumulate
+        start_cursor = recorded_teacher_stream_state(resume)
+        if start_cursor is None:
+            ckpt = torch.load(resume, map_location="cpu", weights_only=False)
+            skip = int(ckpt.get("step", 0)) * batch_size * accumulate
+    live_state = TeacherStreamState()
+    effective_held_out: Sequence[str] | None = (
+        tuple(held_out_shard)
+        if held_out_shard
+        else (None if train_shard else DEFAULT_HELD_OUT_SHARDS)
+    )
     stream = corpus_teacher_stream(
         layout.samples,
         labels or data_dir / "labels",
         table,
         shards=train_shard or None,
+        held_out=effective_held_out,
         typos=typos,
         typo_table=typo_table,
+        syllables=syllables,
         unit_initials=unit_initials,
         unit_lexicon=unit_lexicon,
         emittable=lexicon.characters,
         context_dropout=context_dropout,
         seed=seed,
         skip_examples=skip,
+        skip_shards=skip_shards,
+        start_cursor=start_cursor,
+        state_out=live_state,
         shuffle_buffer=shuffle_buffer,
     )
     cfg = TeacherTrainConfig(
@@ -2850,7 +2876,14 @@ def train_teacher(
         gradient_checkpointing=device.type == "cuda",
     )
     summary = train_teacher_loop(
-        teacher, tokenizer, stream, out, cfg, resume_path=resume, init_from=init_from
+        teacher,
+        tokenizer,
+        stream,
+        out,
+        cfg,
+        resume_path=resume,
+        init_from=init_from,
+        stream_state=live_state,
     )
     typer.echo(json.dumps(summary, indent=2))
 
@@ -2943,11 +2976,131 @@ def eval_teacher(
         out.write_text(rendered + "\n", encoding="utf-8")
 
 
+@train_app.command("generate-beams")
+def train_generate_beams(
+    checkpoint: Path = typer.Option(..., "--checkpoint", help="Key-level student checkpoint"),
+    data_dir: Path = DATA_DIR,
+    labels: Path = LABELS,
+    out: Path = typer.Option(..., "--out", help="Output directory for Stage A Parquet shards"),
+    char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
+    typo_table: Path = typer.Option(None, "--typo-table"),
+    syllables: Path = typer.Option(None, "--syllables"),
+    typos: bool = typer.Option(True, "--typos/--no-typos"),
+    unit_initials: float = UNIT_INITIALS,
+    unit_lexicon: Path = UNIT_LEXICON,
+    context_dropout: float = typer.Option(0.25, "--context-dropout"),
+    train_shard: list[str] = TRAIN_SHARD,
+    held_out_shard: list[str] = HELD_OUT_SHARD,
+    skip_shards: int = typer.Option(0, "--skip-shards"),
+    beam: int = typer.Option(8, "--beam"),
+    top_k: int = typer.Option(8, "--top-k"),
+    beta: float = typer.Option(2.0, "--beta"),
+    gamma: float = typer.Option(1.0, "--gamma"),
+    viterbi: bool = typer.Option(False, "--viterbi/--sum"),
+    token_budget: int = typer.Option(8192, "--token-budget"),
+    batch_records: int = typer.Option(256, "--batch-records"),
+    checkpoint_every_rows: int = typer.Option(2000, "--checkpoint-every-rows"),
+    max_per_shard: int = typer.Option(None, "--max-per-shard"),
+    seed: int = SEED,
+    verbose: bool = VERBOSE,
+) -> None:
+    """Decode corpus shards with the key-level student into Stage A beam Parquet shards (#361)."""
+    configure(verbose)
+    import torch
+
+    from mlime.data.corpus import default_char_table
+    from mlime.legality import Legality
+    from mlime.locate import find_upwards
+    from mlime.train.beams import generate_student_beams
+    from mlime.train.e2e import load_key_model, recorded_characters, recorded_config
+    from mlime.train.key_eval import KeyDecoder, KeyWeights, build_key_collator
+    from mlime.train.run import Vocabularies
+    from mlime.train.samples import DEFAULT_CONTEXT_TOKENS
+    from mlime.train.teacher import DEFAULT_HELD_OUT_SHARDS
+    from mlime.typo import SYLLABLES_RELATIVE, default_typo_table
+
+    table = char_table or default_char_table()
+    if table is None:
+        raise typer.BadParameter("no char_pinyin.tsv found; pass --char-table")
+    typo = typo_table or default_typo_table()
+    if typo is None:
+        raise typer.BadParameter("no typo.json found; pass --typo-table")
+    inventory = syllables or find_upwards(SYLLABLES_RELATIVE)
+    if inventory is None:
+        raise typer.BadParameter("no syllables.txt found; pass --syllables")
+    recorded = recorded_config(checkpoint)
+    if recorded.keys is None:
+        raise typer.BadParameter(f"{checkpoint} is not a key-level checkpoint")
+    effective_emittable = emittable if emittable is not None else recorded_characters(checkpoint)
+    vocabularies = Vocabularies.load(
+        table, recorded.base_model, recorded.context, emittable=effective_emittable
+    )
+    legality = Legality.load(
+        vocabularies.lexicon.characters,
+        char_table=table,
+        typo_table=typo,
+        syllables=inventory,
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, _ = load_key_model(checkpoint, vocabularies.lexicon, device)
+    collator = build_key_collator(
+        vocabularies.spans,
+        vocabularies.lexicon,
+        vocabularies.tokenizer,
+        vocabularies.context_tokenizer,
+        with_context=True,
+        max_context_tokens=DEFAULT_CONTEXT_TOKENS,
+    )
+    decoder = KeyDecoder(
+        model=model,
+        lexicon=vocabularies.lexicon,
+        collator=collator,
+        legality=legality,
+        options=recorded.keys.options,
+        device=device,
+        token_budget=token_budget,
+        beam=beam,
+        top_k=top_k,
+    )
+    layout = DataLayout(data_dir)
+    effective_held_out: Sequence[str] | None = (
+        tuple(held_out_shard)
+        if held_out_shard
+        else (None if train_shard else DEFAULT_HELD_OUT_SHARDS)
+    )
+    summary = generate_student_beams(
+        decoder,
+        layout.samples,
+        labels or data_dir / "labels",
+        out,
+        weights=KeyWeights(beta=beta, gamma=gamma, viterbi=viterbi),
+        shards=train_shard or None,
+        held_out=effective_held_out,
+        skip_shards=skip_shards,
+        typos=typos,
+        typo_table=typo,
+        unit_initials=unit_initials,
+        unit_lexicon=unit_lexicon,
+        context_dropout=context_dropout,
+        seed=seed,
+        max_per_shard=max_per_shard,
+        batch_records=batch_records,
+        checkpoint_every_rows=checkpoint_every_rows,
+    )
+    typer.echo(json.dumps(summary, indent=2))
+
+
 @train_app.command("label-teacher")
 def train_label_teacher(
     adapter: Path = typer.Option(..., "--adapter", help="Saved teacher checkpoint or adapter"),
     data_dir: Path = DATA_DIR,
     labels: Path = LABELS,
+    candidates_dir: Path | None = typer.Option(
+        None,
+        "--candidates-dir",
+        help="Stage A student beam Parquet shards; skips 27B beam decode (#361)",
+    ),
     out: Path = typer.Option(..., "--out", help="Output directory for Parquet T1/T2/T3 shards"),
     model: str = typer.Option("Qwen/Qwen3.8-27B", "--model"),
     revision: str = typer.Option("37561816e66b5b9153b1b64c10968c18c1e6f4a0", "--revision"),
@@ -2962,6 +3115,7 @@ def train_label_teacher(
     unit_lexicon: Path = UNIT_LEXICON,
     context_dropout: float = typer.Option(0.25, "--context-dropout"),
     train_shard: list[str] = TRAIN_SHARD,
+    held_out_shard: list[str] = HELD_OUT_SHARD,
     beam: int = typer.Option(8, "--beam"),
     gamma: float = typer.Option(1.0, "--gamma"),
     top_k_t1: int = typer.Option(32, "--top-k-t1"),
@@ -2972,7 +3126,7 @@ def train_label_teacher(
     seed: int = SEED,
     verbose: bool = VERBOSE,
 ) -> None:
-    """Write offline resumable T1/T2/T3 Parquet teacher labels shard by shard (S5, #191)."""
+    """Write offline resumable T1/T2/T3 Parquet teacher labels shard by shard (S5, #191, #361)."""
     configure(verbose)
     import torch
 
@@ -2980,6 +3134,8 @@ def train_label_teacher(
     from mlime.legality import Legality
     from mlime.locate import find_upwards
     from mlime.train.teacher import (
+        DEFAULT_HELD_OUT_SHARDS,
+        label_candidates_shards,
         label_corpus_shards,
         load_student_lexicon,
         load_teacher,
@@ -2990,20 +3146,10 @@ def train_label_teacher(
     table = char_table or default_char_table()
     if table is None:
         raise typer.BadParameter("no char_pinyin.tsv found; pass --char-table")
-    typo = typo_table or default_typo_table()
-    if typo is None:
-        raise typer.BadParameter("no typo.json found; pass --typo-table")
-    inventory = syllables or find_upwards(SYLLABLES_RELATIVE)
-    if inventory is None:
-        raise typer.BadParameter("no syllables.txt found; pass --syllables")
     effective_emittable: Path | Sequence[str] | None = (
         emittable if emittable is not None else recorded_teacher_characters(adapter)
     )
     lexicon = load_student_lexicon(table, emittable=effective_emittable)
-    legality = Legality.load(
-        lexicon.characters, char_table=table, typo_table=typo, syllables=inventory
-    )
-    layout = DataLayout(data_dir)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     teacher, tokenizer = load_teacher(
@@ -3017,6 +3163,37 @@ def train_label_teacher(
         gradient_checkpointing=False,
         adapter_path=adapter,
     )
+    if candidates_dir is not None:
+        summary = label_candidates_shards(
+            teacher,
+            tokenizer,
+            candidates_dir,
+            out,
+            shards=train_shard or None,
+            top_k_t1=top_k_t1,
+            max_per_shard=max_per_shard,
+            batch_records=batch_records,
+            score_batch_size=score_batch_size,
+            checkpoint_every_rows=checkpoint_every_rows,
+        )
+        typer.echo(json.dumps(summary, indent=2))
+        return
+
+    typo = typo_table or default_typo_table()
+    if typo is None:
+        raise typer.BadParameter("no typo.json found; pass --typo-table")
+    inventory = syllables or find_upwards(SYLLABLES_RELATIVE)
+    if inventory is None:
+        raise typer.BadParameter("no syllables.txt found; pass --syllables")
+    legality = Legality.load(
+        lexicon.characters, char_table=table, typo_table=typo, syllables=inventory
+    )
+    layout = DataLayout(data_dir)
+    effective_held_out: Sequence[str] | None = (
+        tuple(held_out_shard)
+        if held_out_shard
+        else (None if train_shard else DEFAULT_HELD_OUT_SHARDS)
+    )
     summary = label_corpus_shards(
         teacher,
         tokenizer,
@@ -3026,6 +3203,7 @@ def train_label_teacher(
         legality,
         out,
         shards=train_shard or None,
+        held_out=effective_held_out,
         typos=typos,
         typo_table=typo,
         syllables=inventory,
