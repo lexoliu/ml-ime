@@ -1072,6 +1072,7 @@ def save_distill_checkpoint(
             "step": step,
             "model": model.state_dict(),
             model.config_key: asdict(model.e2e_config),
+            "characters": list(model.emittable_characters),
             "optimiser": optimiser.state_dict(),
             "distill": asdict(config),
         },
@@ -1104,6 +1105,7 @@ class ParquetDistillSource:
     seed: int = 0
     charlm_path: Path | None = None
     mix_shards: int = 16
+    emittable: tuple[str, ...] | None = None
 
     def open(
         self,
@@ -1111,7 +1113,12 @@ class ParquetDistillSource:
         """Open shards, vocabularies, legality, and optional Char-LM vocab in the worker."""
         from mlime.train.run import Vocabularies
 
-        vocabularies = Vocabularies.load(self.char_table, self.base_model, self.context_model)
+        vocabularies = Vocabularies.load(
+            self.char_table,
+            self.base_model,
+            self.context_model,
+            emittable=self.emittable,
+        )
         legality = Legality.load(
             vocabularies.lexicon.characters,
             char_table=self.char_table,
@@ -1314,6 +1321,12 @@ def train_distill_loop(
     start_step = 0
     if resume_path is not None and resume_path.is_file():
         ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+        ckpt_chars = ckpt.get("characters")
+        if ckpt_chars is not None and tuple(ckpt_chars) != model.emittable_characters:
+            raise ValueError(
+                f"resume checkpoint {resume_path} has {len(ckpt_chars)} emittable characters, "
+                f"expected {len(model.emittable_characters)}"
+            )
         model.load_resumed(ckpt["model"], resume_path)
         if "optimiser" in ckpt:
             optimiser.load_state_dict(ckpt["optimiser"])

@@ -517,7 +517,7 @@ def test_a_teacher_run_trains_resumes_and_refuses_a_leg_without_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_: vocabularies))
+    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_, **__: vocabularies))
     monkeypatch.setattr(BertConfig, "from_pretrained", classmethod(lambda cls, *_: TINY))
     parent = parent_checkpoint(lexicon, reader_vocab, tmp_path / "parent.pt")
     samples_dir, labels_dir = corpus

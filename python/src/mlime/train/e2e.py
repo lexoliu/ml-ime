@@ -12,7 +12,7 @@ itself.
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -144,11 +144,123 @@ def initialise(
     return model
 
 
+def checkpoint_characters(state: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """Return the emittable characters stored in *state*, or ``None`` for pre-#214 checkpoints."""
+    raw = state.get("characters")
+    if raw is None:
+        return None
+    if not isinstance(raw, list | tuple) or not all(
+        isinstance(c, str) and len(c) == 1 for c in raw
+    ):
+        raise ValueError("checkpoint 'characters' record is malformed")
+    return tuple(raw)
+
+
+def recorded_characters(path: Path) -> tuple[str, ...] | None:
+    """Read the emittable characters from *path* without loading tensor weights into memory."""
+    state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    return checkpoint_characters(state)
+
+
+def _resolve_source_characters(
+    state: Mapping[str, Any],
+    weights: Mapping[str, torch.Tensor],
+    char_table: Path | None,
+    path: Path | str,
+) -> tuple[str, ...]:
+    """Identify the emission order of *weights* from checkpoint metadata or ``decoder.emit_ids``."""
+    emit_ids = weights.get("decoder.emit_ids")
+    if not isinstance(emit_ids, torch.Tensor):
+        raise ValueError(f"{path} holds no decoder.emit_ids buffer")
+    stored = checkpoint_characters(state)
+    if stored is not None:
+        if len(stored) != emit_ids.numel():
+            raise ValueError(
+                f"{path} lists {len(stored)} characters but decoder.emit_ids has {emit_ids.numel()}"
+            )
+        return stored
+    if char_table is None:
+        raise ValueError(
+            f"{path} has no 'characters' metadata; pass char_table to derive source characters"
+        )
+    embed = weights.get("decoder.reader.embed.weight")
+    vocab = CharVocab.from_char_table(char_table)
+    if not isinstance(embed, torch.Tensor) or int(embed.shape[0]) != len(vocab):
+        raise ValueError(
+            f"{path} cannot derive source characters from {char_table}: reader alphabet mismatch"
+        )
+    return tuple(vocab.chars[int(idx)] for idx in emit_ids.tolist())
+
+
+def remap_emittable_weights(
+    weights: Mapping[str, torch.Tensor],
+    *,
+    source_characters: Sequence[str],
+    target_lexicon: Lexicon,
+    target_emit_ids: torch.Tensor,
+    target_state: Mapping[str, torch.Tensor],
+    path: Path | str = "checkpoint",
+) -> dict[str, torch.Tensor]:
+    """Remap emission-indexed tensors from *source_characters* into *target_lexicon* (#214).
+
+    Preserves every trained row of ``head.decoder.weight`` and ``head.decoder.bias``
+    by character key even when newly added characters shift codepoint-sorted
+    indices. Newly added rows keep *target_state*'s fresh weights and start their
+    bias at ``min(old_bias)`` so untrained rare characters do not hijack trained
+    homophones at step 0.
+    """
+    src = tuple(source_characters)
+    old_weight = weights.get("head.decoder.weight")
+    if not isinstance(old_weight, torch.Tensor):
+        raise ValueError(f"{path} holds no head.decoder.weight")
+    if old_weight.shape[0] != len(src):
+        raise ValueError(
+            f"{path}'s head.decoder.weight has {old_weight.shape[0]} rows, "
+            f"not {len(src)} source characters"
+        )
+    target_index = {ch: idx for idx, ch in enumerate(target_lexicon.characters)}
+    missing = [ch for ch in src if ch not in target_index]
+    if missing:
+        raise ValueError(
+            f"cannot widen {path}: {len(missing)} source character(s) absent from target "
+            f"emittable set ({missing[:8]!r})"
+        )
+    new_positions = torch.tensor([target_index[ch] for ch in src], dtype=torch.long)
+
+    remapped = dict(weights)
+    new_weight = target_state["head.decoder.weight"].detach().clone().to(dtype=old_weight.dtype)
+    new_weight.index_copy_(0, new_positions, old_weight)
+    remapped["head.decoder.weight"] = new_weight
+
+    old_bias = weights.get("head.decoder.bias")
+    if isinstance(old_bias, torch.Tensor) and "head.decoder.bias" in target_state:
+        floor = float(old_bias.min().item()) if old_bias.numel() > 0 else 0.0
+        new_bias = torch.full(
+            (target_lexicon.size,), floor, dtype=old_bias.dtype, device=old_bias.device
+        )
+        new_bias.index_copy_(0, new_positions, old_bias)
+        remapped["head.decoder.bias"] = new_bias
+
+    remapped["candidate_mask"] = target_lexicon.candidate_mask.clone()
+    remapped["emittable_token_ids"] = target_lexicon.token_ids.clone()
+    remapped["decoder.emit_ids"] = target_emit_ids.long().clone()
+    log.info(
+        "widened checkpoint emittable head",
+        source=str(path),
+        old_emittable=len(src),
+        new_emittable=target_lexicon.size,
+        added=target_lexicon.size - len(src),
+    )
+    return remapped
+
+
 def from_checkpoint(
     state: dict[str, Any],
     lexicon: Lexicon,
     config: E2EConfig | None = None,
     bert_config: BertConfig | None = None,
+    *,
+    target_emit_ids: torch.Tensor | None = None,
 ) -> E2EModel:
     """Build the model an e2e checkpoint describes, without its weights.
 
@@ -157,11 +269,14 @@ def from_checkpoint(
     a segment resumed under a different objective is refused with the field
     name rather than silently switching mid-schedule, and a run started from
     a finished checkpoint (``--init-e2e``) trains the objective it asks for.
+    When *target_emit_ids* is given, the model is constructed with that widened
+    emission map instead of requiring the checkpoint's ``decoder.emit_ids`` to
+    match *lexicon*'s size (#214).
     """
     if config is None:
         config = E2EConfig.from_record(_record(state, "e2e", "checkpoint"))
     weights = _weights(state, "checkpoint")
-    emit_ids = weights.get("decoder.emit_ids")
+    emit_ids = target_emit_ids if target_emit_ids is not None else weights.get("decoder.emit_ids")
     if not isinstance(emit_ids, torch.Tensor):
         raise ValueError("the checkpoint's model record holds no decoder.emit_ids buffer")
     if emit_ids.numel() != lexicon.size:
@@ -210,13 +325,22 @@ def recorded_config(path: Path) -> E2EConfig:
 
 
 def load_key_model(
-    path: Path, lexicon: Lexicon, device: torch.device, bert_config: BertConfig | None = None
+    path: Path,
+    lexicon: Lexicon,
+    device: torch.device,
+    bert_config: BertConfig | None = None,
+    *,
+    char_table: Path | None = None,
+    allow_widen: bool = False,
 ) -> tuple[KeyE2EModel, int]:
     """The key-level checkpoint at *path* for the constrained search, and its step.
 
     Only a joint-stage model (S2, #257) decodes from keys: an S1 model's
     decoder reads span-end states, which a search without a segmentation
-    does not have, and a span model has no key front.
+    does not have, and a span model has no key front. When *allow_widen* is
+    True and *lexicon* is a superset of the checkpoint's emittable characters
+    (#214), emission-indexed weights are remapped by character key into the
+    widened head using ``char_table``'s reader alphabet.
     """
     state = torch.load(path, map_location="cpu", weights_only=False)
     recorded = E2EConfig.from_record(_record(state, "e2e", path))
@@ -227,10 +351,46 @@ def load_key_model(
             f"{path} is a key warm-up (S1); its decoder reads span ends, which the search "
             "over keys has none of"
         )
-    model = from_checkpoint(state, lexicon, bert_config=bert_config)
-    if not isinstance(model, KeyE2EModel):
-        raise TypeError(f"{path} built a {type(model).__name__}, not a key-level model")
-    model.load_resumed(_weights(state, path), path)
+    weights = _weights(state, path)
+    old_emit_ids = weights.get("decoder.emit_ids")
+    stored_chars = checkpoint_characters(state)
+    needs_widen = (
+        allow_widen
+        and isinstance(old_emit_ids, torch.Tensor)
+        and (
+            old_emit_ids.numel() != lexicon.size
+            or (stored_chars is not None and stored_chars != lexicon.characters)
+        )
+    )
+    if needs_widen:
+        if char_table is None:
+            raise ValueError(f"widening {path} requires char_table to compute target emit_ids")
+        source_chars = _resolve_source_characters(state, weights, char_table, path)
+        target_emit_ids = emittable_ids(lexicon, CharVocab.from_char_table(char_table))
+        model = from_checkpoint(
+            state, lexicon, bert_config=bert_config, target_emit_ids=target_emit_ids
+        )
+        if not isinstance(model, KeyE2EModel):
+            raise TypeError(f"{path} built a {type(model).__name__}, not a key-level model")
+        remapped = remap_emittable_weights(
+            weights,
+            source_characters=source_chars,
+            target_lexicon=lexicon,
+            target_emit_ids=target_emit_ids,
+            target_state=model.state_dict(),
+            path=path,
+        )
+        model.load_resumed(remapped, path)
+    else:
+        if stored_chars is not None and stored_chars != lexicon.characters:
+            raise ValueError(
+                f"{path}'s emittable character inventory ({len(stored_chars)}) disagrees "
+                f"with this lexicon ({lexicon.size})"
+            )
+        model = from_checkpoint(state, lexicon, bert_config=bert_config)
+        if not isinstance(model, KeyE2EModel):
+            raise TypeError(f"{path} built a {type(model).__name__}, not a key-level model")
+        model.load_resumed(weights, path)
     model.to(device).eval()
     return model, int(state["step"])
 
@@ -321,6 +481,7 @@ def build_from(
     key_warm_up: bool = False,
     train_fill_tower: FillTowerTraining | None = None,
     key_ranking: KeyRankingConfig | None = None,
+    emittable: Path | Sequence[str] | None = None,
 ) -> tuple[E2EModel, Vocabularies]:
     """The model the e2e checkpoint at *source* describes, under this stage's losses.
 
@@ -354,8 +515,29 @@ def build_from(
         train_fill_tower=train_fill_tower,
         key_ranking=key_ranking,
     )
-    vocabularies = Vocabularies.load(char_table, recorded.base_model, context)
-    model = from_checkpoint(state, vocabularies.lexicon, wanted)
+    effective_emittable = emittable if emittable is not None else checkpoint_characters(state)
+    vocabularies = Vocabularies.load(
+        char_table, recorded.base_model, context, emittable=effective_emittable
+    )
+    weights = _weights(state, source)
+    old_emit_ids = weights.get("decoder.emit_ids")
+    widening = (
+        with_weights
+        and isinstance(old_emit_ids, torch.Tensor)
+        and (
+            old_emit_ids.numel() != vocabularies.lexicon.size
+            or (
+                checkpoint_characters(state) is not None
+                and checkpoint_characters(state) != vocabularies.lexicon.characters
+            )
+        )
+    )
+    target_emit_ids = (
+        emittable_ids(vocabularies.lexicon, CharVocab.from_char_table(char_table))
+        if widening
+        else None
+    )
+    model = from_checkpoint(state, vocabularies.lexicon, wanted, target_emit_ids=target_emit_ids)
     joint = keys is not None and not key_warm_up
     if recorded.keys is not None:
         carried = (
@@ -403,7 +585,20 @@ def build_from(
                 raise TypeError(f"a key front config built a {type(model).__name__}")
             model.load_warmed_up(_weights(state, source), source)
         elif recorded.context == context:
-            model.load_resumed(_weights(state, source), source)
+            if widening:
+                assert target_emit_ids is not None
+                source_chars = _resolve_source_characters(state, weights, char_table, source)
+                remapped = remap_emittable_weights(
+                    weights,
+                    source_characters=source_chars,
+                    target_lexicon=vocabularies.lexicon,
+                    target_emit_ids=target_emit_ids,
+                    target_state=model.state_dict(),
+                    path=source,
+                )
+                model.load_resumed(remapped, source)
+            else:
+                model.load_resumed(weights, source)
         elif recorded.context is None:
             swap_in_qwen(model, _weights(state, source), source)
         else:
@@ -586,6 +781,7 @@ def e2e(
     train_fill_tower: FillTowerTraining | None = None,
     key_ranking: KeyRankingConfig | None = None,
     key_teacher: Path | None = None,
+    emittable: Path | Sequence[str] | None = None,
 ) -> RunResult:
     """Train the end-to-end model over *slices.train*; score held-out both ways.
 
@@ -691,6 +887,7 @@ def e2e(
             key_warm_up=key_warm_up,
             train_fill_tower=train_fill_tower,
             key_ranking=key_ranking,
+            emittable=emittable,
         )
     else:
         if init_encoder is None or init_decoder is None:
@@ -758,6 +955,7 @@ def e2e(
             keys=keys,
             key_ranking=key_ranking,
             key_teacher=key_teacher,
+            emittable=lexicon.characters,
         )
         for index in range(virtual)
     ]

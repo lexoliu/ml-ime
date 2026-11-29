@@ -36,6 +36,10 @@ from mlime.typo import CorrectionTable, corrections_fixture_spans
 #: The generated candidate-union fixture the Rust parity test reads.
 CANDIDATES_FIXTURE_RELATIVE = Path("crates/ime-decode/tests/fixtures/typo-candidates.json")
 
+#: Sentinel in ``Lexicon.token_ids`` for characters admitted to the widened
+#: emittable set (#214) that have no single-token id in the base tokenizer.
+NO_TOKEN_ID = -1
+
 
 def read_char_readings(path: Path) -> dict[str, tuple[str, ...]]:
     """Parse ``char_pinyin.tsv`` into ``{character: (reading, ...)}``.
@@ -389,22 +393,94 @@ def read_emittable(path: Path) -> tuple[str, ...]:
     return characters
 
 
+def build_widened_emittable(
+    samples_dir: Path,
+    char_table: Path,
+    vocabulary: Mapping[str, int],
+    *,
+    min_count: int = 10,
+    shards: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Union base tokenizer intersection with lexicon chars seen at *min_count* times.
+
+    Reads the ``text`` column of each sample Parquet shard in *samples_dir* and
+    adds every character present in *char_table* whose occurrence count is at
+    least *min_count* (#214). The returned sequence is sorted by Unicode code
+    point, matching :func:`build_lexicon`.
+    """
+    if min_count < 1:
+        raise ValueError(f"min_count must be positive, got {min_count}")
+    import pyarrow.parquet as pq  # type: ignore[import-untyped]
+
+    readings = read_char_readings(char_table)
+    base = {character for character in readings if character in vocabulary}
+    if shards is not None:
+        paths = [samples_dir / name for name in shards]
+    else:
+        paths = sorted(samples_dir.glob("*.parquet"))
+    if not paths:
+        raise FileNotFoundError(f"no sample Parquet shards found under {samples_dir}")
+
+    counts: dict[str, int] = {}
+    for path in paths:
+        table = pq.read_table(path, columns=["text"])
+        for text in table.column("text").to_pylist():
+            if not isinstance(text, str):
+                continue
+            for ch in text:
+                if ch in readings and ch not in base:
+                    counts[ch] = counts.get(ch, 0) + 1
+
+    added = {ch for ch, count in counts.items() if count >= min_count}
+    widened = tuple(sorted(base | added))
+    log.info(
+        "widened emittable set computed",
+        shards=len(paths),
+        min_count=min_count,
+        base=len(base),
+        added=len(added),
+        total=len(widened),
+    )
+    return widened
+
+
 def build_lexicon(
     readings: Mapping[str, tuple[str, ...]],
     vocabulary: Mapping[str, int],
     spans: SpanVocab,
+    *,
+    emittable: Sequence[str] | None = None,
 ) -> Lexicon:
-    """Intersect the lexicon with a tokenizer's vocabulary and build the span masks.
+    """Build the emittable character set and span masks.
 
-    *vocabulary* is the base model's ``token -> id`` map. Every character that
-    appears in it as a whole token and has at least one typeable reading becomes
-    emittable; the mask marks a ``(span, character)`` pair when one of that
-    character's readings starts with the span.
+    Without *emittable*, every character present in both *readings* and the base
+    model's *vocabulary* becomes emittable (the 7,322-character MacBERT
+    intersection). With *emittable*, that explicit character set is used instead
+    (#214): every character must carry at least one reading in *readings*, and
+    characters absent from *vocabulary* carry :data:`NO_TOKEN_ID` (``-1``) in
+    ``token_ids`` so the CTC head allocates freshly initialised token-less rows.
     """
-    characters = tuple(sorted(character for character in readings if character in vocabulary))
-    if not characters:
-        raise ValueError("the lexicon and the tokenizer vocabulary do not intersect")
-    token_ids = torch.tensor([vocabulary[character] for character in characters], dtype=torch.long)
+    if emittable is None:
+        characters = tuple(sorted(character for character in readings if character in vocabulary))
+        if not characters:
+            raise ValueError("the lexicon and the tokenizer vocabulary do not intersect")
+        token_ids = torch.tensor(
+            [vocabulary[character] for character in characters], dtype=torch.long
+        )
+    else:
+        bad = [c for c in emittable if len(c) != 1 or c not in readings]
+        if bad:
+            raise ValueError(
+                f"emittable set contains {len(bad)} character(s) without readings in char_pinyin: "
+                f"{bad[:8]!r}"
+            )
+        characters = tuple(sorted(set(emittable)))
+        if not characters:
+            raise ValueError("emittable character set is empty")
+        token_ids = torch.tensor(
+            [vocabulary.get(character, NO_TOKEN_ID) for character in characters],
+            dtype=torch.long,
+        )
     mask = torch.zeros((len(spans), len(characters)), dtype=torch.bool)
     homophones: dict[str, list[int]] = {}
     for index, character in enumerate(characters):
@@ -423,6 +499,7 @@ def build_lexicon(
         lexicon=len(readings),
         vocabulary=len(vocabulary),
         emittable=len(characters),
+        tokenless=int((token_ids == NO_TOKEN_ID).sum()),
         spans=len(spans),
         spans_admitting_nothing=empty,
     )

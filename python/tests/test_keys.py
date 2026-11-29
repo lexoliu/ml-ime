@@ -840,7 +840,7 @@ def test_an_s1_run_logs_every_component_resumes_exactly_and_is_scored_against_it
     monkeypatch: pytest.MonkeyPatch,
     train_fill_tower: FillTowerTraining | None,
 ) -> None:
-    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_: vocabularies))
+    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_, **__: vocabularies))
     monkeypatch.setattr(BertConfig, "from_pretrained", classmethod(lambda cls, *_: TINY))
     parent = parent_checkpoint(lexicon, reader_vocab, tmp_path / "parent.pt")
     samples_dir, labels_dir = corpus
@@ -1511,7 +1511,7 @@ def test_an_s2_run_starts_from_s1_resumes_exactly_and_reports_its_held_out_recor
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Through ``e2e()``: S1 over a span parent, S2 over S1, an S2 resume, and the refusals."""
-    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_: vocabularies))
+    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_, **__: vocabularies))
     monkeypatch.setattr(BertConfig, "from_pretrained", classmethod(lambda cls, *_: TINY))
     parent = parent_checkpoint(lexicon, reader_vocab, tmp_path / "parent.pt")
     samples_dir, labels_dir = corpus
@@ -1811,7 +1811,7 @@ def test_an_s2_prelude_eos_stage_starts_from_s1_compiles_and_locks_its_flags(
 ) -> None:
     from torch._dynamo.utils import counters
 
-    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_: vocabularies))
+    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_, **__: vocabularies))
     monkeypatch.setattr(BertConfig, "from_pretrained", classmethod(lambda cls, *_: TINY))
     parent = parent_checkpoint(lexicon, reader_vocab, tmp_path / "parent.pt")
     samples_dir, labels_dir = corpus

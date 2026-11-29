@@ -25,6 +25,8 @@ from mlime.data import DataLayout
 from mlime.logging import configure
 
 if TYPE_CHECKING:  # the training modules pull in torch; --help must not
+    from collections.abc import Sequence
+
     from mlime.data import idiom_set
     from mlime.train.e2e_model import E2EConfig, KeyRankingConfig, RankingConfig
     from mlime.train.keys import FillTowerTraining, KeyFrontConfig
@@ -67,6 +69,12 @@ EXCLUDE = typer.Option(
 # run, and two copies of these definitions is how that happens.
 LABELS = typer.Option(None, "--labels", help="Label shards; defaults to <data-dir>/labels")
 CHAR_TABLE = typer.Option(None, "--char-table", help="ime-pinyin's char_pinyin.tsv")
+EMITTABLE = typer.Option(
+    None,
+    "--emittable",
+    help="One-character-per-line emittable character file (#214); defaults to the base "
+    "tokenizer intersection (or the checkpoint's recorded set)",
+)
 TRAIN_SHARD = typer.Option(
     None,
     "--train-shard",
@@ -939,6 +947,7 @@ def train_e2e(
     labels: Path = LABELS,
     out: Path = typer.Option(Path("runs/e2e"), help="Where checkpoints and metrics go"),
     char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
     train_shard: list[str] = TRAIN_SHARD,
     held_out_shard: list[str] = HELD_OUT_SHARD,
     init_encoder: Path = typer.Option(
@@ -1190,6 +1199,7 @@ def train_e2e(
                 key_rank_teacher_scale,
             ),
             key_teacher=key_rank_teacher,
+            emittable=emittable,
         )
     except torch.cuda.OutOfMemoryError as error:
         # The peak is recorded even at the crash, and the cache freed before
@@ -1245,6 +1255,7 @@ def train_count_batches(
     data_dir: Path = DATA_DIR,
     labels: Path = LABELS,
     char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
     train_shard: list[str] = TRAIN_SHARD,
     held_out_shard: list[str] = HELD_OUT_SHARD,
     token_budget: int = TOKEN_BUDGET,
@@ -1319,7 +1330,7 @@ def train_count_batches(
     # The batches are packed by characters, so the context tower's tokenizer
     # does not enter the count: the base model's own stands for every tower.
     census = count_batches(
-        Vocabularies.load(paths.char_table, base_model, None),
+        Vocabularies.load(paths.char_table, base_model, None, emittable=emittable),
         paths,
         route_a_slices(data_dir, train_shard, held_out_shard),
         token_budget=token_budget,
@@ -1429,20 +1440,45 @@ def train_emittable(
     out: Path = typer.Option(..., help="Where the one-character-per-line set goes"),
     char_table: Path = typer.Option(None, help="ime-pinyin's char_pinyin.tsv"),
     base_model: str = typer.Option("hfl/chinese-macbert-base", help="The base checkpoint"),
+    data_dir: Path | None = typer.Option(
+        None,
+        "--data-dir",
+        help="Sample corpus root to widen the emittable set from (#214); omitted writes the "
+        "base tokenizer intersection only",
+    ),
+    min_count: int = typer.Option(
+        10,
+        "--min-count",
+        help="Minimum corpus occurrences in --data-dir to include a lexicon character outside "
+        "the base tokenizer (#214)",
+    ),
+    train_shard: list[str] = TRAIN_SHARD,
     verbose: bool = VERBOSE,
 ) -> None:
-    """Write the characters a route A model over *base_model* can emit."""
+    """Write the characters a model over *base_model* can emit (optionally widened, #214)."""
     configure(verbose)
     from mlime.data.corpus import default_char_table
-    from mlime.train.lexicon import write_emittable
-    from mlime.train.run import build_lexicon_for, load_tokenizer
+    from mlime.train.lexicon import build_widened_emittable, write_emittable
+    from mlime.train.run import build_lexicon_for, load_tokenizer, vocabulary_of
     from mlime.train.spans import SpanVocab
 
     table = char_table or default_char_table()
     if table is None:
         raise typer.BadParameter("no char_pinyin.tsv found above the working directory")
     tokenizer = load_tokenizer(base_model)
-    written = write_emittable(out, build_lexicon_for(table, tokenizer, SpanVocab.load()))
+    widened = (
+        build_widened_emittable(
+            DataLayout(data_dir).samples,
+            table,
+            vocabulary_of(tokenizer),
+            min_count=min_count,
+            shards=train_shard or None,
+        )
+        if data_dir is not None
+        else None
+    )
+    lexicon = build_lexicon_for(table, tokenizer, SpanVocab.load(), emittable=widened)
+    written = write_emittable(out, lexicon)
     typer.echo(f"{written} emittable characters")
 
 
@@ -1641,6 +1677,7 @@ def export_keys(
         help="Where weights.safetensors, key-model.json, tokenizer.json and reference.npz go",
     ),
     char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
     verbose: bool = VERBOSE,
 ) -> None:
     """Write the key-level model's bundle for the Core ML conversion to read."""
@@ -1648,7 +1685,7 @@ def export_keys(
     import torch
 
     from mlime.data.corpus import default_char_table
-    from mlime.train.e2e import load_key_model, recorded_config
+    from mlime.train.e2e import load_key_model, recorded_characters, recorded_config
     from mlime.train.key_bundle import write_key_bundle
     from mlime.train.run import Vocabularies
 
@@ -1661,7 +1698,10 @@ def export_keys(
             f"{checkpoint} reads context through a Qwen tower; the key bundle is MacBERT's "
             "context tower only"
         )
-    vocabularies = Vocabularies.load(table, recorded.base_model, None)
+    effective_emittable = emittable if emittable is not None else recorded_characters(checkpoint)
+    vocabularies = Vocabularies.load(
+        table, recorded.base_model, None, emittable=effective_emittable
+    )
     model, step = load_key_model(checkpoint, vocabularies.lexicon, torch.device("cpu"))
     manifest = write_key_bundle(
         model,
@@ -2187,6 +2227,7 @@ def eval_keys(
     ),
     eval_set: Path = typer.Option(..., help="The eval set: each record's pinyin is its keys"),
     char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
     typo_table: Path = typer.Option(
         None, help="ime-pinyin's typo.json, which the verifier reads; found upwards when omitted"
     ),
@@ -2297,6 +2338,10 @@ def eval_keys(
         raise typer.BadParameter("an --arc-prior above 0 proposes the entries of --arcs; pass it")
     if arcs is not None and coreml is not None:
         raise typer.BadParameter("--arcs runs in the PyTorch decode; the Core ML one has none")
+    if emittable is not None and coreml is not None:
+        raise typer.BadParameter(
+            "--coreml reads its emittable characters from key-model.json; omit --emittable"
+        )
     if arc_width < 1:
         raise typer.BadParameter("--arc-width must be positive")
     grid = weight_grid(beta, gamma, combinations, arc_prior)
@@ -2348,6 +2393,7 @@ def eval_keys(
             arcs=arcs,
             arc_categories=arc_category,
             arc_width=arc_width,
+            emittable=emittable,
         )
         source = f"checkpoint: {checkpoint}"
     report = report_keys(
@@ -2375,6 +2421,7 @@ def eval_rerank_keys(
     dump: Path = typer.Option(..., help="An `eval keys` dump of one slice at one weight point"),
     eval_set: Path = typer.Option(..., help="The eval set the dump was decoded from"),
     char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
     typo_table: Path = typer.Option(
         None, help="ime-pinyin's typo.json; found upwards when omitted"
     ),
@@ -2432,6 +2479,7 @@ def eval_rerank_keys(
         with_context=context,
         token_budget=token_budget,
         dev_share=dev_share,
+        emittable=emittable,
     )
     decoder = run.decoder
     if not isinstance(decoder, KeyDecoder):
@@ -2701,6 +2749,7 @@ def train_teacher(
     data_dir: Path = DATA_DIR,
     labels: Path = LABELS,
     char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
     out: Path = typer.Option(..., "--out", help="Directory for teacher checkpoints and metrics"),
     model: str = typer.Option("Qwen/Qwen3.8-27B", "--model", help="Base Qwen3.5 model name"),
     revision: str = typer.Option(
@@ -2740,13 +2789,19 @@ def train_teacher(
         corpus_teacher_stream,
         load_student_lexicon,
         load_teacher,
+        recorded_teacher_characters,
         train_teacher_loop,
     )
 
     table = char_table or default_char_table()
     if table is None:
         raise typer.BadParameter("no char_pinyin.tsv found; pass --char-table")
-    lexicon = load_student_lexicon(table)
+    effective_emittable: Path | Sequence[str] | None = emittable
+    if effective_emittable is None and resume is not None and resume.is_file():
+        effective_emittable = recorded_teacher_characters(resume)
+    if effective_emittable is None and init_from is not None and init_from.is_file():
+        effective_emittable = recorded_teacher_characters(init_from)
+    lexicon = load_student_lexicon(table, emittable=effective_emittable)
     layout = DataLayout(data_dir)
     rev = revision or None
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -2774,6 +2829,7 @@ def train_teacher(
         typo_table=typo_table,
         unit_initials=unit_initials,
         unit_lexicon=unit_lexicon,
+        emittable=lexicon.characters,
         context_dropout=context_dropout,
         seed=seed,
         skip_examples=skip,
@@ -2808,6 +2864,7 @@ def eval_teacher(
     lora_rank: int = typer.Option(64, "--lora-rank"),
     lora_alpha: float = typer.Option(128.0, "--lora-alpha"),
     char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
     typo_table: Path = typer.Option(None, "--typo-table"),
     syllables: Path = typer.Option(None, "--syllables"),
     slice_: str = typer.Option("dev", "--slice", help="dev, test or all"),
@@ -2828,7 +2885,12 @@ def eval_teacher(
     from mlime.data.corpus import default_char_table
     from mlime.legality import Legality
     from mlime.locate import find_upwards
-    from mlime.train.teacher import evaluate_teacher, load_student_lexicon, load_teacher
+    from mlime.train.teacher import (
+        evaluate_teacher,
+        load_student_lexicon,
+        load_teacher,
+        recorded_teacher_characters,
+    )
     from mlime.typo import SYLLABLES_RELATIVE, default_typo_table
 
     table = char_table or default_char_table()
@@ -2840,7 +2902,10 @@ def eval_teacher(
     inventory = syllables or find_upwards(SYLLABLES_RELATIVE)
     if inventory is None:
         raise typer.BadParameter("no syllables.txt found; pass --syllables")
-    lexicon = load_student_lexicon(table)
+    effective_emittable: Path | Sequence[str] | None = (
+        emittable if emittable is not None else recorded_teacher_characters(adapter)
+    )
+    lexicon = load_student_lexicon(table, emittable=effective_emittable)
     legality = Legality.load(
         lexicon.characters, char_table=table, typo_table=typo, syllables=inventory
     )
@@ -2889,6 +2954,7 @@ def train_label_teacher(
     lora_rank: int = typer.Option(64, "--lora-rank"),
     lora_alpha: float = typer.Option(128.0, "--lora-alpha"),
     char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
     typo_table: Path = typer.Option(None, "--typo-table"),
     syllables: Path = typer.Option(None, "--syllables"),
     typos: bool = typer.Option(True, "--typos/--no-typos"),
@@ -2913,7 +2979,12 @@ def train_label_teacher(
     from mlime.data.corpus import default_char_table
     from mlime.legality import Legality
     from mlime.locate import find_upwards
-    from mlime.train.teacher import label_corpus_shards, load_student_lexicon, load_teacher
+    from mlime.train.teacher import (
+        label_corpus_shards,
+        load_student_lexicon,
+        load_teacher,
+        recorded_teacher_characters,
+    )
     from mlime.typo import SYLLABLES_RELATIVE, default_typo_table
 
     table = char_table or default_char_table()
@@ -2925,7 +2996,10 @@ def train_label_teacher(
     inventory = syllables or find_upwards(SYLLABLES_RELATIVE)
     if inventory is None:
         raise typer.BadParameter("no syllables.txt found; pass --syllables")
-    lexicon = load_student_lexicon(table)
+    effective_emittable: Path | Sequence[str] | None = (
+        emittable if emittable is not None else recorded_teacher_characters(adapter)
+    )
+    lexicon = load_student_lexicon(table, emittable=effective_emittable)
     legality = Legality.load(
         lexicon.characters, char_table=table, typo_table=typo, syllables=inventory
     )
@@ -2957,6 +3031,7 @@ def train_label_teacher(
         syllables=inventory,
         unit_initials=unit_initials,
         unit_lexicon=unit_lexicon,
+        emittable=lexicon.characters,
         context_dropout=context_dropout,
         seed=seed,
         beam=beam,
@@ -2980,6 +3055,7 @@ def train_distill_keys(
     ),
     out: Path = typer.Option(..., "--out", help="Output directory for checkpoints and metrics"),
     char_table: Path = CHAR_TABLE,
+    emittable: Path | None = EMITTABLE,
     typo_table: Path = typer.Option(None, "--typo-table"),
     syllables: Path = typer.Option(None, "--syllables"),
     charlm_teacher: Path = typer.Option(
@@ -3035,7 +3111,7 @@ def train_distill_keys(
         TeacherLabelShards,
         train_distill_loop,
     )
-    from mlime.train.e2e import load_key_model, recorded_config
+    from mlime.train.e2e import load_key_model, recorded_characters, recorded_config
     from mlime.train.run import Vocabularies
     from mlime.typo import SYLLABLES_RELATIVE, default_typo_table
 
@@ -3050,7 +3126,14 @@ def train_distill_keys(
         raise typer.BadParameter("no syllables.txt found; pass --syllables")
 
     recorded = recorded_config(init_from)
-    vocabularies = Vocabularies.load(table, recorded.base_model, recorded.context)
+    effective_emittable: Path | Sequence[str] | None = emittable
+    if effective_emittable is None and resume is not None and resume.is_file():
+        effective_emittable = recorded_characters(resume)
+    if effective_emittable is None:
+        effective_emittable = recorded_characters(init_from)
+    vocabularies = Vocabularies.load(
+        table, recorded.base_model, recorded.context, emittable=effective_emittable
+    )
     legality = Legality.load(
         vocabularies.lexicon.characters,
         char_table=table,
@@ -3058,7 +3141,9 @@ def train_distill_keys(
         syllables=inventory,
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, _ = load_key_model(init_from, vocabularies.lexicon, device)
+    model, _ = load_key_model(
+        init_from, vocabularies.lexicon, device, char_table=table, allow_widen=True
+    )
     collator = vocabularies.key_collator(context_dropout=0.0, seed=seed)
     cfg = DistillTrainConfig(
         distill=DistillConfig(
@@ -3105,6 +3190,7 @@ def train_distill_keys(
             seed=seed,
             charlm_path=charlm_teacher if lm_weight > 0.0 else None,
             mix_shards=mix_shards,
+            emittable=vocabularies.lexicon.characters,
         )
         if prefetch_batches > 0
         else None

@@ -243,13 +243,14 @@ class BertContextTower(BertModel, ContextTower):  # type: ignore[misc]  # transf
 
 
 class RestrictedMlmHead(nn.Module):
-    """The base MLM head with its output rows cut to the emittable characters.
+    """The base MLM head with its output rows mapped to the emittable characters.
 
-    Slicing rather than masking after the fact is a compute decision: the full
-    head scores 21,128 tokens of which 14,000 are characters nobody types, and
-    the restricted head is a third of the matmul. The rows are copied out of the
-    pretrained decoder, so the head starts as the base head's restriction and not
-    as a fresh layer.
+    Rows carrying a valid base-vocabulary token id copy the pretrained decoder's
+    weights and biases. Widened characters absent from the base tokenizer carry
+    ``token_id < 0`` (:data:`~mlime.train.lexicon.NO_TOKEN_ID`, #214) and are
+    initialised with small normal weights (std 0.02, matching BERT) and a bias
+    at the minimum of the valid rows so newly added rare characters never
+    outscore trained homophones at step 0.
     """
 
     def __init__(self, transform: nn.Module, decoder: nn.Linear, token_ids: torch.Tensor):
@@ -259,9 +260,27 @@ class RestrictedMlmHead(nn.Module):
             decoder.in_features, token_ids.numel(), bias=decoder.bias is not None
         )
         with torch.no_grad():
-            self.decoder.weight.copy_(decoder.weight.index_select(0, token_ids))
-            if decoder.bias is not None and self.decoder.bias is not None:
-                self.decoder.bias.copy_(decoder.bias.index_select(0, token_ids))
+            valid = token_ids >= 0
+            if bool(valid.all()):
+                self.decoder.weight.copy_(decoder.weight.index_select(0, token_ids))
+                if decoder.bias is not None and self.decoder.bias is not None:
+                    self.decoder.bias.copy_(decoder.bias.index_select(0, token_ids))
+            else:
+                # 0.02 matches BERT's default initializer_range.
+                nn.init.normal_(self.decoder.weight, mean=0.0, std=0.02)
+                valid_positions = valid.nonzero(as_tuple=False).squeeze(-1)
+                valid_tokens = token_ids.index_select(0, valid_positions)
+                if valid_positions.numel() > 0:
+                    self.decoder.weight.index_copy_(
+                        0, valid_positions, decoder.weight.index_select(0, valid_tokens)
+                    )
+                if decoder.bias is not None and self.decoder.bias is not None:
+                    if valid_positions.numel() > 0:
+                        valid_biases = decoder.bias.index_select(0, valid_tokens)
+                        self.decoder.bias.fill_(float(valid_biases.min().item()))
+                        self.decoder.bias.index_copy_(0, valid_positions, valid_biases)
+                    else:
+                        self.decoder.bias.zero_()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Emission-space logits for every position."""
@@ -445,6 +464,7 @@ class RouteAModel(nn.Module):
         )
         self.register_buffer("candidate_mask", lexicon.candidate_mask, persistent=True)
         self.register_buffer("emittable_token_ids", lexicon.token_ids, persistent=True)
+        self.emittable_characters: tuple[str, ...] = lexicon.characters
         self.checkpoint_encoder = False
 
     @classmethod

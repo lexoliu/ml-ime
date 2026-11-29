@@ -401,7 +401,7 @@ def test_teacher_stream_and_label_shards_use_key_sample_builder(
     syllables = data / "syllables.txt"
     samples_dir, labels_dir = corpus
 
-    monkeypatch.setattr("mlime.train.teacher.load_student_lexicon", lambda _p: lexicon)
+    monkeypatch.setattr("mlime.train.teacher.load_student_lexicon", lambda _p, **_: lexicon)
     legality = Legality.load(
         lexicon.characters,
         char_table=char_table,

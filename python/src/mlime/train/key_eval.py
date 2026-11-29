@@ -922,6 +922,7 @@ def load_key_run(
     arcs: Path | None = None,
     arc_categories: Sequence[str] = ("idiom",),
     arc_width: int = DEFAULT_ARC_WIDTH,
+    emittable: Path | Sequence[str] | None = None,
 ) -> tuple[KeyRun, int]:
     """Everything an evaluation of *checkpoint* on *eval_set* needs, and the checkpoint's step.
 
@@ -932,13 +933,16 @@ def load_key_run(
     is the word arcs' lexicon file (#282), read for *arc_categories* over the
     model's emittable set.
     """
-    from mlime.train.e2e import load_key_model, recorded_config
+    from mlime.train.e2e import load_key_model, recorded_characters, recorded_config
     from mlime.train.run import Vocabularies
 
     recorded = recorded_config(checkpoint)
     if recorded.keys is None:
         raise ValueError(f"{checkpoint} is a span model; `mlime eval e2e` decodes it")
-    vocabularies = Vocabularies.load(char_table, recorded.base_model, recorded.context)
+    effective_emittable = emittable if emittable is not None else recorded_characters(checkpoint)
+    vocabularies = Vocabularies.load(
+        char_table, recorded.base_model, recorded.context, emittable=effective_emittable
+    )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, step = load_key_model(checkpoint, vocabularies.lexicon, device)
     collator = build_key_collator(
