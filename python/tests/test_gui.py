@@ -6,7 +6,16 @@ from pathlib import Path
 
 import pytest
 
-from mlime.gui import DEV_SHARE, digest, measure, read_results, slice_indices, write_report
+from mlime.gui import (
+    DEV_SHARE,
+    BucketMetrics,
+    _clean_candidates,
+    digest,
+    measure,
+    read_results,
+    slice_indices,
+    write_report,
+)
 
 
 def _eval_rows() -> list[dict[str, object]]:
@@ -224,3 +233,204 @@ def test_measure_refuses_a_mismatched_run_slice(tmp_path: Path) -> None:
     )
     scored = measure(results_plain, eval_set, "apple", slice_="test", dev_share=0.0)
     assert scored.result.records == 1
+
+
+def test_clean_candidates_strips_leading_ax_chrome() -> None:
+    assert _clean_candidates(["列表", "中国", "种过"]) == ("中国", "种过")
+    assert _clean_candidates(["精选", "中国"]) == ("中国",)
+    assert _clean_candidates(["list", "中国", "种过"]) == ("中国", "种过")
+    assert _clean_candidates(["列表", "精选", "中国"]) == ("中国",)
+    # Non-leading occurrences are genuine candidates and stay intact.
+    assert _clean_candidates(["中国", "列表", "精选"]) == ("中国", "列表", "精选")
+    assert _clean_candidates(["列表"]) == ()
+    assert _clean_candidates([]) == ()
+
+
+def test_measure_apple_chrome_stripping_and_first_page_5_cap(tmp_path: Path) -> None:
+    eval_set = _write(tmp_path, "eval.jsonl", _eval_rows())
+    results = _write(
+        tmp_path,
+        "apple.jsonl",
+        [
+            {"type": "meta", "engine": "apple", "slice": "all"},
+            # Leading "列表" shifts slots: after stripping, "中国" sits at slot #2.
+            {
+                "record": 0,
+                "committed": "种过",
+                "first_page": ["列表", "种过", "中国", "中过", "终过", "众过"],
+                "wall_ms": 10,
+            },
+            # After stripping "列表", "人民" sits at slot #7 (index 6):
+            # counts in raw first_page_exact, NOT in fair first_page_5.
+            {
+                "record": 1,
+                "committed": "人名",
+                "first_page": ["列表", "人名", "仁民", "任敏", "韧民", "忍民", "认民", "人民"],
+                "wall_ms": 20,
+            },
+            # Committed exact hit counts in top1, top2 and first_page_5 even if
+            # first_page is empty.
+            {"record": 2, "committed": "银行", "first_page": [], "wall_ms": 30},
+        ],
+    )
+    report = measure(results, eval_set, "apple", slice_="all")
+    assert report.result.top1 == pytest.approx(1 / 3)
+    assert report.result.first_page_exact == pytest.approx(2 / 3)
+    assert report.top2 == pytest.approx(2 / 3)
+    assert report.first_page_5 == pytest.approx(2 / 3)
+
+    payload = report.as_dict()
+    assert payload["top2"] == pytest.approx(2 / 3)
+    assert payload["first_page_5"] == pytest.approx(2 / 3)
+    _assert_bucket(
+        report.buckets["han_ge_10"],
+        records=0,
+        top1=0.0,
+        top2=0.0,
+        first_page_5=0.0,
+        length_mismatches=0,
+    )
+    rendered = report.render()
+    assert "top-2" in rendered and "first-page-5" in rendered
+
+
+def _assert_bucket(
+    bucket: BucketMetrics,
+    *,
+    records: int,
+    top1: float,
+    top2: float,
+    first_page_5: float,
+    length_mismatches: int,
+) -> None:
+    assert bucket["records"] == records
+    assert bucket["top1"] == pytest.approx(top1)
+    assert bucket["top2"] == pytest.approx(top2)
+    assert bucket["first_page_5"] == pytest.approx(first_page_5)
+    assert bucket["length_mismatches"] == length_mismatches
+
+
+def test_measure_sogou_slot2_cloud_hit(tmp_path: Path) -> None:
+    eval_set = _write(
+        tmp_path,
+        "eval.jsonl",
+        [
+            {"pinyin": "yunduanhouxuan", "text": "云端候选"},
+            {"pinyin": "bendihouxuan", "text": "本地候选"},
+        ],
+    )
+    results = _write(
+        tmp_path,
+        "sogou.jsonl",
+        [
+            {"type": "meta", "engine": "sogou", "slice": "all", "cloud_wait_ms": 600},
+            # Sogou places its cloud candidate in slot #2 while Space commits slot #1.
+            {
+                "record": 0,
+                "committed": "运段后选",
+                "first_page": ["运段后选", "云端候选", "云段", "运段"],
+                "wall_ms": 650,
+                "chunk_commits": 0,
+            },
+            {
+                "record": 1,
+                "committed": "本地候选",
+                "first_page": ["本地候选", "本地后选", "本地", "奔地"],
+                "wall_ms": 640,
+                "chunk_commits": 0,
+            },
+        ],
+    )
+    report = measure(results, eval_set, "sogou", slice_="all")
+    assert report.result.top1 == pytest.approx(1 / 2)
+    assert report.top2 == pytest.approx(1.0)
+    assert report.first_page_5 == pytest.approx(1.0)
+
+
+def test_measure_length_buckets(tmp_path: Path) -> None:
+    eval_rows: list[dict[str, object]] = [
+        # 9 Han chars (han_le_9), 18 keys (keys_le_64): exact top-1 hit.
+        {"pinyin": "a" * 18, "text": "一二三四五六七八九"},
+        # 10 Han chars (han_ge_10), 64 keys (keys_le_64): slot #2 hit, same length.
+        {"pinyin": "b" * 64, "text": "一二三四五六七八九十"},
+        # 12 Han chars (han_ge_10), 65 keys (keys_gt_64): slot #4 hit, length mismatch.
+        {"pinyin": "c" * 65, "text": "甲乙丙丁戊己庚辛壬癸子丑"},
+        # 4 Han chars (han_le_9), 70 keys (keys_gt_64): miss + length mismatch.
+        {"pinyin": "d" * 70, "text": "春夏秋冬"},
+    ]
+    eval_set = _write(tmp_path, "eval.jsonl", eval_rows)
+    results = _write(
+        tmp_path,
+        "results.jsonl",
+        [
+            {"type": "meta", "engine": "sogou", "slice": "all"},
+            {
+                "record": 0,
+                "committed": "一二三四五六七八九",
+                "first_page": ["一二三四五六七八九"],
+                "wall_ms": 100,
+            },
+            {
+                "record": 1,
+                "committed": "错错错错错错错错错错",
+                "first_page": ["错错错错错错错错错错", "一二三四五六七八九十"],
+                "wall_ms": 200,
+            },
+            {
+                "record": 2,
+                "committed": "甲乙丙丁戊己",
+                "first_page": ["甲乙丙丁戊己", "错1", "错2", "甲乙丙丁戊己庚辛壬癸子丑"],
+                "wall_ms": 300,
+                "chunk_commits": 1,
+            },
+            {
+                "record": 3,
+                "committed": "春夏秋",
+                "first_page": ["春夏秋", "错1", "错2", "错3", "错4", "错5", "春夏秋冬"],
+                "wall_ms": 400,
+                "chunk_commits": 1,
+            },
+        ],
+    )
+    report = measure(results, eval_set, "sogou", slice_="all")
+    buckets = report.buckets
+
+    _assert_bucket(
+        buckets["han_le_9"],
+        records=2,
+        top1=1 / 2,
+        top2=1 / 2,
+        first_page_5=1 / 2,
+        length_mismatches=1,
+    )
+    _assert_bucket(
+        buckets["han_ge_10"],
+        records=2,
+        top1=0.0,
+        top2=1 / 2,
+        first_page_5=1.0,
+        length_mismatches=1,
+    )
+    _assert_bucket(
+        buckets["keys_le_64"],
+        records=2,
+        top1=1 / 2,
+        top2=1.0,
+        first_page_5=1.0,
+        length_mismatches=0,
+    )
+    _assert_bucket(
+        buckets["keys_gt_64"],
+        records=2,
+        top1=0.0,
+        top2=0.0,
+        first_page_5=1 / 2,
+        length_mismatches=2,
+    )
+
+    out = tmp_path / "report.json"
+    write_report(report, out)
+    payload = json.loads(out.read_text())
+    assert set(payload["buckets"]) == {"han_le_9", "han_ge_10", "keys_le_64", "keys_gt_64"}
+    assert payload["buckets"]["keys_gt_64"]["records"] == 2
+    assert "keys_gt_64" in report.render()

@@ -23,7 +23,7 @@ import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from mlime.rescore import DumpedRecord
 from mlime.rime import RimeResult, Typed, evaluate
@@ -31,6 +31,66 @@ from mlime.rime import RimeResult, Typed, evaluate
 #: The share of each eval set reserved for tuning, as in
 #: ``ime-eval``'s ``--dev-share 0.0905``.
 DEV_SHARE = 0.0905
+
+#: Non-candidate AX chrome headers Apple's TextInputUI panel prepends to its
+#: candidate list ("列表"/"精选" in Chinese locale, "list" in English).
+AX_CHROME_HEADERS: frozenset[str] = frozenset({"列表", "精选", "list"})
+
+
+class BucketMetrics(TypedDict):
+    """Exact and fair first-page metrics for one length bucket."""
+
+    records: int
+    top1: float
+    top2: float
+    first_page_5: float
+    length_mismatches: int
+
+
+def _clean_candidates(first_page: Sequence[str]) -> tuple[str, ...]:
+    """Strip leading AX chrome headers so candidate slots align across engines."""
+    start = 0
+    while start < len(first_page) and first_page[start] in AX_CHROME_HEADERS:
+        start += 1
+    return tuple(first_page[start:])
+
+
+def _bucket_metrics(items: Sequence[Typed]) -> BucketMetrics:
+    """Compute exact top-1, cleaned top-2 / first-page-5 and length mismatches."""
+    total = len(items)
+    if total == 0:
+        return {
+            "records": 0,
+            "top1": 0.0,
+            "top2": 0.0,
+            "first_page_5": 0.0,
+            "length_mismatches": 0,
+        }
+    top1_hits = 0
+    top2_hits = 0
+    fp5_hits = 0
+    mismatches = 0
+    for item in items:
+        expected = item.record.text
+        cleaned = _clean_candidates(item.first_page)
+        if item.committed == expected:
+            top1_hits += 1
+            top2_hits += 1
+            fp5_hits += 1
+        elif expected in cleaned[:2]:
+            top2_hits += 1
+            fp5_hits += 1
+        elif expected in cleaned[:5]:
+            fp5_hits += 1
+        if len(item.committed) != len(expected):
+            mismatches += 1
+    return {
+        "records": total,
+        "top1": top1_hits / total,
+        "top2": top2_hits / total,
+        "first_page_5": fp5_hits / total,
+        "length_mismatches": mismatches,
+    }
 
 
 def digest(pinyin: str, text: str, context: str | None) -> int:
@@ -154,6 +214,9 @@ class GuiReport:
     result: RimeResult
     rows: tuple[GuiRow, ...]
     typed: tuple[Typed, ...]
+    top2: float
+    first_page_5: float
+    buckets: dict[str, BucketMetrics]
 
     @property
     def wall_ms(self) -> tuple[int, ...]:
@@ -166,6 +229,9 @@ class GuiReport:
             "engine": self.engine,
             "run": self.meta,
             "result": self.result.as_dict(),
+            "top2": self.top2,
+            "first_page_5": self.first_page_5,
+            "buckets": self.buckets,
             "wall_ms": {
                 "total": sum(self.wall_ms),
                 "mean": statistics.mean(self.wall_ms) if self.wall_ms else 0.0,
@@ -188,15 +254,22 @@ class GuiReport:
         """A few lines for the terminal."""
         r = self.result
         wall = f"{sum(self.wall_ms) / 60000:.1f} min" if self.wall_ms else "0 min"
-        return "\n".join(
-            [
-                f"engine {self.engine} ({self.meta.get('input_source_id', 'no meta')})",
-                f"{r.records} records: top-1 {r.top1:.4f}, "
-                f"first page exact {r.first_page_exact:.4f}, "
-                f"characters right {r.characters_right:.4f} of {r.characters}, "
-                f"length mismatches {r.length_mismatches}, wall {wall}",
-            ]
-        )
+        lines = [
+            f"engine {self.engine} ({self.meta.get('input_source_id', 'no meta')})",
+            f"{r.records} records: top-1 {r.top1:.4f}, top-2 {self.top2:.4f}, "
+            f"first-page-5 {self.first_page_5:.4f}, "
+            f"first page exact {r.first_page_exact:.4f}, "
+            f"characters right {r.characters_right:.4f} of {r.characters}, "
+            f"length mismatches {r.length_mismatches}, wall {wall}",
+        ]
+        for name, bucket in self.buckets.items():
+            lines.append(
+                f"  {name} ({bucket['records']}): "
+                f"top-1 {bucket['top1']:.4f}, top-2 {bucket['top2']:.4f}, "
+                f"first-page-5 {bucket['first_page_5']:.4f}, "
+                f"length mismatches {bucket['length_mismatches']}"
+            )
+        return "\n".join(lines)
 
 
 def measure(
@@ -238,12 +311,22 @@ def measure(
         )
         for row in kept
     ]
+    overall = _bucket_metrics(typed)
+    buckets: dict[str, BucketMetrics] = {
+        "han_le_9": _bucket_metrics([t for t in typed if len(t.record.text) <= 9]),
+        "han_ge_10": _bucket_metrics([t for t in typed if len(t.record.text) >= 10]),
+        "keys_le_64": _bucket_metrics([t for t in typed if len(t.record.pinyin) <= 64]),
+        "keys_gt_64": _bucket_metrics([t for t in typed if len(t.record.pinyin) > 64]),
+    }
     return GuiReport(
         engine=engine,
         meta=meta,
         result=evaluate(typed),
         rows=tuple(kept),
         typed=tuple(typed),
+        top2=overall["top2"],
+        first_page_5=overall["first_page_5"],
+        buckets=buckets,
     )
 
 

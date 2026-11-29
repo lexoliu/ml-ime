@@ -18,6 +18,10 @@ import Foundation
 ///   --record-timeout-ms N
 ///                     per-record wall budget; exceeding it writes a
 ///                     failure line instead of hanging (default 20000)
+///   --cloud-wait-ms N
+///                     minimum wait for cloud candidates to settle before
+///                     accepting (default: engine-specific — apple 0,
+///                     sogou 600, baidu 500)
 ///   --slice S         dev|test|all — which keyed split to type (default all;
 ///                     the split is the record hash, dev share 0.0905)
 ///   --watch-bundle S  extra bundle-id substring whose processes are read for
@@ -30,6 +34,7 @@ struct Args {
     var list = false
     var keyWaitCapMs = 300
     var recordTimeoutMs = 20_000
+    var cloudWaitMs: Int?
     var slice = "all"
     var watchBundle: String?
 
@@ -47,13 +52,22 @@ struct Args {
                 args.keyWaitCapMs = iterator.next().flatMap(Int.init) ?? 300
             case "--record-timeout-ms":
                 args.recordTimeoutMs = iterator.next().flatMap(Int.init) ?? 20_000
+            case "--cloud-wait-ms":
+                guard let raw = iterator.next(), let value = Int(raw), value >= 0 else {
+                    FileHandle.standardError.write(
+                        "ime-drive: --cloud-wait-ms requires a non-negative integer\n"
+                            .data(using: .utf8)!)
+                    exit(2)
+                }
+                args.cloudWaitMs = value
             case "--slice": args.slice = iterator.next() ?? "all"
             case "--watch-bundle": args.watchBundle = iterator.next()
             case "--help", "-h":
                 let usage =
                     "usage: ime-drive --engine <apple|sogou|baidu> --eval-set f.jsonl "
-                    + "--out o.jsonl [--limit N] [--key-wait-cap-ms N] [--list] "
-                    + "[--watch-bundle S]\n"
+                    + "--out o.jsonl [--limit N] [--key-wait-cap-ms N] "
+                    + "[--record-timeout-ms N] [--cloud-wait-ms N] "
+                    + "[--slice dev|test|all] [--list] [--watch-bundle S]\n"
                 FileHandle.standardError.write(usage.data(using: .utf8)!)
                 exit(0)
             default:
@@ -79,20 +93,27 @@ struct EngineSpec {
     /// drawn) readiness is keyed on the panel's window-server presence and
     /// the accessibility read is skipped outright.
     let panelHasAxText: Bool
+    /// Minimum settle wait (ms) after the last keystroke so network-backed
+    /// cloud candidates (observed 200-600 ms over the network) can arrive and
+    /// update the panel before Space is pressed.
+    let defaultCloudWaitMs: Int
 }
 
 let engines: [String: EngineSpec] = [
     "apple": EngineSpec(
         sourceIdHints: ["com.apple.inputmethod.scim.itabc"],
-        bundleHints: ["com.apple.inputmethod"], panelHasAxText: true
+        bundleHints: ["com.apple.inputmethod"], panelHasAxText: true,
+        defaultCloudWaitMs: 0
     ),
     "sogou": EngineSpec(
         sourceIdHints: ["com.sogou.inputmethod.sogou.pinyin", "sogou"],
-        bundleHints: ["sogou"], panelHasAxText: true
+        bundleHints: ["sogou"], panelHasAxText: true,
+        defaultCloudWaitMs: 600
     ),
     "baidu": EngineSpec(
         sourceIdHints: ["com.baidu.inputmethod.baiduim.pinyin", "baidu"],
-        bundleHints: ["baidu"], panelHasAxText: false
+        bundleHints: ["baidu"], panelHasAxText: false,
+        defaultCloudWaitMs: 500
     ),
 ]
 
@@ -236,14 +257,15 @@ FileHandle.standardError.write(
 
 // The driver runs off the main thread: the main thread must stay in the run
 // loop so the input method's commits reach the text view.
+let cloudWaitMs = args.cloudWaitMs ?? spec.defaultCloudWaitMs
 nonisolated(unsafe) var driver: Driver!
 do {
     driver = try Driver(
         engine: args.engine, evalSet: evalSet, out: out, textView: textView,
         watchPids: watchPids, bundleHints: hints, sourceID: source.id,
         clientBounds: clientBounds, keyWaitCapMs: args.keyWaitCapMs,
-        recordTimeoutMs: args.recordTimeoutMs, slice: args.slice,
-        panelHasAxText: spec.panelHasAxText)
+        recordTimeoutMs: args.recordTimeoutMs, cloudWaitMs: cloudWaitMs,
+        slice: args.slice, panelHasAxText: spec.panelHasAxText)
 } catch {
     err("setup failed: \(error.localizedDescription)")
 }

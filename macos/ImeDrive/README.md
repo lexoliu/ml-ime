@@ -6,7 +6,8 @@ accepts the default candidate until the composition is consumed — what a user
 gets by pressing space. One JSON line per record; the output file is the
 journal, so a run is resumable by repeating the command.
 
-    ime-drive --engine <apple|sogou|baidu> --eval-set <jsonl> --out <jsonl> [--slice dev|test|all]
+    ime-drive --engine <apple|sogou|baidu> --eval-set <jsonl> --out <jsonl> \
+      [--slice dev|test|all] [--cloud-wait-ms N]
 
 ## Eval sets
 
@@ -83,6 +84,17 @@ record over the 20 s budget is written as a failure line, never retried.
 ~1–2.3 s/record → each twin is well over an hour; the sweep runs
 unattended.
 
+- `--cloud-wait-ms N` — minimum settle wait (ms) before accepting so
+  network-backed cloud candidates can arrive and update the panel. Defaults
+  are engine-specific (`apple` 0, `sogou` 600, `baidu` 500) and recorded in
+  the journal's meta line as `cloud_wait_ms`.
+- **Buffer-full chunk commits** — Sogou and Baidu cap their composition
+  buffer at 64 bytes and drop further keystrokes. When a keystroke leaves the
+  view state unchanged after >=50 pending keys in the current chunk, the
+  driver settles candidates (capturing `first_page` if not yet seen), commits
+  the chunk with Space, re-posts the refused keystroke into a fresh
+  composition, and records the count in each record line as `chunk_commits`.
+
 ## One twin per fresh engine state
 
 The three twins are the SAME sentences typed three ways. A committed
@@ -127,7 +139,9 @@ as `all`).
 
 - apple — `com.apple.inputmethod.SCIM.ITABC`, built in. Candidate window is
   a TextInputUI panel owned by the client process; AX exposes every
-  candidate (all pages).
+  candidate plus a leading chrome label (`列表`/`精选`/`list`), so
+  `CandidateWindow.normalize` strips leading chrome headers and caps
+  `first_page` to the first 10 candidates.
 - sogou — engine-process candidate window; clean 5-candidate first page in
   AX.
 - baidu — candidate panel exposes NO AX text (custom-drawn): `first_page`

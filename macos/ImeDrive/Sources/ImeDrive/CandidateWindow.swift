@@ -173,11 +173,20 @@ enum CandidateWindow {
         return false
     }
 
+    /// Non-candidate AX chrome headers Apple's TextInputUI panel prepends to
+    /// its candidate list ("列表"/"精选" in Chinese locale, "list" in English).
+    private static let axChromeHeaders: Set<String> = ["列表", "精选", "list"]
+    /// Maximum normalized candidates kept per page so Apple's 200-item AX tree
+    /// dump does not spill off-page candidates into `first_page`.
+    private static let maxFirstPage = 10
+
     /// Strip the row label a candidate window prepends ("1.", "1 ", "2、") and
-    /// whitespace. A label is digits FOLLOWED by a separator — a string like
-    /// "3D打印" keeps its leading digit, since it is the candidate.
+    /// whitespace, drop leading AX chrome headers, and cap to the first page.
+    /// A label is digits FOLLOWED by a separator — a string like "3D打印"
+    /// keeps its leading digit, since it is the candidate.
     static func normalize(_ strings: [String]) -> [String] {
         var result: [String] = []
+        var strippingLeading = true
         for raw in strings {
             var text = raw
             if let range = text.range(
@@ -187,7 +196,13 @@ enum CandidateWindow {
                 text.removeSubrange(range)
             }
             text = text.trimmingCharacters(in: .whitespaces)
-            if !text.isEmpty { result.append(text) }
+            if text.isEmpty { continue }
+            if strippingLeading && Self.axChromeHeaders.contains(text) {
+                continue
+            }
+            strippingLeading = false
+            result.append(text)
+            if result.count >= Self.maxFirstPage { break }
         }
         return result
     }
