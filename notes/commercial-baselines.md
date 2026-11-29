@@ -1,4 +1,4 @@
-# Commercial baselines on the eval3 twins (2026-09-25, GUI engines 2026-09-27)
+# Commercial baselines on the eval3 twins (2026-09-25, GUI engines 2026-09-27, fair Sogou re-run 2026-11-29)
 
 Issue #51. Every number the project reports is relative to its own trigram
 (`notes/route-a-v2.md`, `notes/char-lm-v1.md`) or to the GPT-6 ceiling
@@ -108,6 +108,91 @@ leads on all three typing styles, by 18 points on full pinyin and by 17 to
 measured without context and without a personal dictionary, which is the
 comparison the product's first-day user faces.
 
+## Fair Sogou re-measurement and length-bucket audit (2026-11-29, issue #362)
+
+Auditing the September journals and `macos/ImeDrive` surfaced five harness biases that
+specifically depressed Sogou (and Baidu):
+
+1. `waitForCandidates` returned as soon as the candidate strip was stable for two 30 ms polls
+   (~60–90 ms), racing Sogou's asynchronous cloud candidate response before pressing Space.
+2. Sogou places its cloud candidate in slot #2 rather than overwriting slot #1, so top-1 alone
+   discards every cloud win.
+3. `eval3` contains 162 test records (3.22%) longer than 64 keystrokes (`44` on mixed, `6` on
+   abbreviated); Sogou and Baidu drop keystrokes past their 64-byte preedit cap, scoring
+   `0/162` exact when typed in one burst.
+4. Apple's accessibility tree exposed up to 201 strings (including a leading `"列表"` header and
+   off-page candidates) vs Sogou's 5-item page.
+5. Rapid `CGEvent` posting occasionally raced trailing keystrokes into the commit.
+
+Issue #362 fixed `macos/ImeDrive` (`--cloud-wait-ms 600` cloud settle wait, automatic Space
+chunk-commit on >64-key preedit stalls with per-record `chunk_commits` accounting, and
+normalised 5-item first-page capture stripping Apple's `"列表"` header) and extended
+`mlime eval gui` with `top-2`, `first-page-5`, and length buckets (`han_le_9` vs `han_ge_10`,
+`keys_le_64` vs `keys_gt_64`).
+
+Sogou 6.25.3 (build `12008`) was then re-run across all three `eval3` test twins on three fresh
+Apple silicon macOS 26.6.2 VMs (one twin per VM, no account, personal dictionary files verified
+absent in each journal's meta line, `cloud_wait_ms = 600`, `0` failed records across all three
+twins). Re-scoring all journals with the updated `mlime eval gui`:
+
+| twin | engine | top-1 | top-2 | first-page-5 | characters right | length mismatches | chunk commits (recs) | s / record |
+|---|---|---|---|---|---|---|---|---|
+| full (`5,027`) | Apple Pinyin (Sep 27) | **60.10%** | **62.86%** | **63.40%** | **90.49%** | 31 | — | 1.11 |
+| full (`5,027`) | Sogou 6.25.3 (Nov 29, fair) | 53.43% | 57.37% | 57.41% | 86.24% | 154 | 177 (175) | 1.37 |
+| full (`5,027`) | Sogou 6.25.1 (Sep 27) | 52.99% | 56.87% | 56.93% | 85.09% | 203 | — | 1.06 |
+| full (`5,027`) | Baidu 6.0.5 (Sep 27) | 43.23% | — | — | 81.43% | 203 | — | 1.06 |
+| abbreviated (`5,050`) | Apple Pinyin (Sep 27) | **11.64%** | **13.05%** | **13.23%** | **51.46%** | 957 | — | 0.87 |
+| abbreviated (`5,050`) | Baidu 6.0.3 (Sep 27) | 6.93% | — | — | 38.90% | 569 | — | 0.63 |
+| abbreviated (`5,050`) | Sogou 6.25.3 (Nov 29, fair) | 6.85% | 9.21% | 9.84% | 37.28% | 798 | 6 (6) | 1.13 |
+| abbreviated (`5,050`) | Sogou 6.25.1 (Sep 27) | 6.89% | 9.19% | 9.84% | 37.25% | 801 | — | 0.72 |
+| mixed (`5,041`) | Apple Pinyin (Sep 27) | **18.77%** | **20.35%** | **20.43%** | **61.45%** | 744 | — | 0.84 |
+| mixed (`5,041`) | Baidu 6.0.3 (Sep 27) | 12.36% | — | — | 51.14% | 535 | — | 0.89 |
+| mixed (`5,041`) | Sogou 6.25.3 (Nov 29, fair) | 12.04% | 15.10% | 16.72% | 50.48% | 617 | 52 (52) | 1.20 |
+| mixed (`5,041`) | Sogou 6.25.1 (Sep 27) | 12.02% | 14.76% | 16.25% | 50.29% | 635 | — | 0.79 |
+
+Baidu's custom-drawn candidate window exposes no accessibility text, so its `top-2` and
+`first-page-5` are omitted (equal to `top-1` in the raw JSON).
+
+**Length and key-cap buckets (top-1 / top-2 / first-page-5, with length mismatches in parentheses):**
+
+| twin | bucket (`n`) | Apple Pinyin | Sogou 6.25.3 (fair) | Sogou 6.25.1 (Sep 27) | Baidu (top-1) |
+|---|---|---|---|---|---|
+| full | `han_le_9` (`2,945`) | 66.08 / 70.63 / 71.54% (`11`) | 65.40 / **71.92** / **71.99%** (`27`) | 65.03 / 71.41 / 71.51% (`31`) | 51.38% (`25`) |
+| full | `han_ge_10` (`2,082`) | **51.63 / 51.87 / 51.87%** (`20`) | 36.50 / 36.79 / 36.79% (`127`) | 35.98 / 36.31 / 36.31% (`172`) | 31.70% (`178`) |
+| full | `keys_le_64` (`4,865`) | **61.05 / 63.91 / 64.46%** (`19`) | 54.98 / 59.05 / 59.10% (`62`) | 54.76 / 58.77 / 58.83% (`53`) | 44.67% (`53`) |
+| full | `keys_gt_64` (`162`) | **31.48 / 31.48 / 31.48%** (`12`) | 6.79 / 6.79 / 6.79% (`92`) | 0.00 / 0.00 / 0.00% (`150`) | 0.00% (`150`) |
+| abbreviated | `han_le_9` (`2,949`) | **15.80 / 18.18 / 18.48%** (`464`) | 10.72 / 14.75 / 15.84% (`462`) | 10.78 / 14.68 / 15.80% (`462`) | 10.65% (`248`) |
+| abbreviated | `han_ge_10` (`2,101`) | **5.81 / 5.85 / 5.85%** (`493`) | 1.43 / 1.43 / 1.43% (`336`) | 1.43 / 1.48 / 1.48% (`339`) | 1.71% (`321`) |
+| mixed | `han_le_9` (`2,932`) | **23.57 / 26.23 / 26.36%** (`384`) | 18.04 / 23.19 / 25.99% (`293`) | 18.01 / 22.65 / 25.20% (`287`) | 17.09% (`259`) |
+| mixed | `han_ge_10` (`2,109`) | **12.09 / 12.19 / 12.19%** (`360`) | 3.70 / 3.84 / 3.84% (`324`) | 3.70 / 3.79 / 3.79% (`348`) | 5.78% (`276`) |
+
+What the fair re-run settles:
+
+1. **Chunk-committing past 64 keys** recovers `11/162` exact sentences on full-pinyin
+   `keys_gt_64` (`0.00% → 6.79%`), cuts full-pinyin length mismatches from `203` to `154`, and
+   lifts Sogou's full-pinyin character accuracy by `+1.15` points (`85.09% → 86.24%`) and top-1
+   by `+0.44` points (`52.99% → 53.43%`).
+2. **Sogou's cloud candidate slot #2 is real on short sentences (`≤ 9` Han chars), and absent
+   on long sentences (`≥ 10` Han chars).** On full-pinyin `han_le_9`, crediting slot #2 adds
+   `+6.52` points (`65.40% → 71.92%`), putting Sogou ahead of Apple Pinyin's top-2 (`70.63%`)
+   and even Apple's first-page-5 (`71.54%`); on mixed `han_le_9`, slot #2 adds `+5.15` points
+   (`18.04% → 23.19%`). On `han_ge_10`, slot #2 adds only `+0.29` points (`36.50% → 36.79%`),
+   leaving Sogou `15.1` points behind Apple Pinyin (`51.63%`), which explains why Apple leads
+   overall (`60.10%` vs `53.43%` top-1 / `57.37%` top-2).
+3. **Against the shipping key-level student** (`s6-soup-3way`, `notes/large-teacher-distillation.md`,
+   Core ML ANE, test slices, context on / off): `77.08 / 70.00%` full (`95.63 / 93.74%` chars),
+   `31.92 / 19.37%` abbreviated (`70.97 / 59.86%` chars), and `42.09 / 30.55%` mixed
+   (`78.57 / 70.62%` chars). Even with context turned off, `s6-soup-3way` leads Apple Pinyin by
+   `+9.90 / +7.73 / +11.78` top-1 points and leads fair Sogou 6.25.3 top-2 (crediting cloud
+   slot #2) by `+12.63 / +10.16 / +15.45` points; with context on, the lead widens to
+   `+16.98 / +20.28 / +23.32` over Apple top-1 and `+19.71 / +22.71 / +26.99` over fair Sogou
+   top-2.
+
+Journals and reports for the fair Sogou re-run live under `data/gui/sogou-v2/` (SHA-256:
+`9005eb7590b70e212a2a431bc085e197c605794a64a904c37dede6701dffd79f` full,
+`a4f66d084c7c83c65f7ee6a296fba214baf598334acbafede3079eaf81316886` abbreviated,
+`6470cc652496edaa589b4dcf9dc0808907f6ec31e831be5d893e433b85b5bba0` mixed).
+
 ## Reproduce
 
 RIME:
@@ -132,10 +217,10 @@ has the install and enable steps per engine and the fresh-state rule):
 
 ```
 macos/ImeDrive/build.sh
-macos/ImeDrive/build/ImeDrive.app/Contents/MacOS/ime-drive --engine sogou \
-  --eval-set data/run3_pool/eval3-abbreviated.jsonl --slice test --out data/gui/sogou/eval3-abbreviated.jsonl
-mlime eval gui --engine sogou --results data/gui/sogou/eval3-abbreviated.jsonl \
-  --eval-set data/run3_pool/eval3-abbreviated.jsonl --out sogou-eval3-abbreviated.json
+macos/ImeDrive/build/ImeDrive.app/Contents/MacOS/ime-drive --engine sogou --cloud-wait-ms 600 \
+  --eval-set data/run3_pool/eval3-abbreviated.jsonl --slice test --out data/gui/sogou-v2/eval3-abbreviated.jsonl
+mlime eval gui --engine sogou --results data/gui/sogou-v2/eval3-abbreviated.jsonl \
+  --eval-set data/run3_pool/eval3-abbreviated.jsonl --out sogou-v2-eval3-abbreviated.json
 ```
 
 The journal is resumable: started again with the same `--out` path the
