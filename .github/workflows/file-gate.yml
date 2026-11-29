@@ -1,0 +1,114 @@
+name: PR File Gate
+
+on:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  file-gate:
+    name: no data or binary files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check added and modified files
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          MAX_BYTES = 1_048_576  # 1 MiB
+          FORBIDDEN_EXTS = {
+              ".gz",
+              ".onnx",
+              ".weights",
+              ".pt",
+              ".bin",
+              ".npz",
+              ".safetensors",
+              ".parquet",
+          }
+          DOC_IMAGE_EXTS = {".webp", ".avif", ".png"}
+          DOC_PREFIXES = ("notes/", "docs/")
+
+          base = os.environ["BASE"]
+          raw_names = subprocess.check_output(
+              ["git", "diff", "-z", "--name-only", "--diff-filter=AMCR", f"{base}...HEAD"]
+          )
+          paths = [p.decode("utf-8", "surrogateescape") for p in raw_names.split(b"\0") if p]
+
+          # Git marks binary diffs with "-\t-\t" in numstat output.
+          raw_numstat = subprocess.check_output(
+              ["git", "diff", "-z", "--numstat", "--diff-filter=AMCR", f"{base}...HEAD"]
+          )
+          git_binary: set[str] = set()
+          tokens = raw_numstat.split(b"\0")
+          i = 0
+          while i < len(tokens):
+              entry = tokens[i]
+              if not entry:
+                  i += 1
+                  continue
+              parts = entry.split(b"\t", 2)
+              if len(parts) < 3:
+                  i += 1
+                  continue
+              added, deleted, name_bytes = parts
+              if name_bytes == b"":
+                  # Rename/copy under -z: next two tokens are old path and new path.
+                  path_str = tokens[i + 2].decode("utf-8", "surrogateescape") if i + 2 < len(tokens) else ""
+                  i += 3
+              else:
+                  path_str = name_bytes.decode("utf-8", "surrogateescape")
+                  i += 1
+              if added == b"-" and deleted == b"-" and path_str:
+                  git_binary.add(path_str)
+
+          errors: list[tuple[str, str]] = []
+          for rel in paths:
+              p = Path(rel)
+              if rel == "data" or rel.startswith("data/"):
+                  errors.append((rel, "adds or modifies a file under data/"))
+
+              ext = p.suffix.lower()
+              if ext in FORBIDDEN_EXTS:
+                  errors.append((rel, f"forbidden data/model extension {ext!r}"))
+
+              if not p.exists() or p.is_symlink() or p.is_dir():
+                  continue
+
+              size = p.stat().st_size
+              if size > MAX_BYTES:
+                  errors.append((rel, f"exceeds 1 MiB limit ({size} bytes)"))
+
+              is_doc_image = ext in DOC_IMAGE_EXTS and rel.startswith(DOC_PREFIXES)
+              if not is_doc_image:
+                  is_bin = rel in git_binary
+                  if not is_bin:
+                      with p.open("rb") as fh:
+                          while chunk := fh.read(65536):
+                              if b"\x00" in chunk:
+                                  is_bin = True
+                                  break
+                  if is_bin:
+                      errors.append((rel, "binary file (only compressed documentation images under notes/ or docs/ are allowed)"))
+
+          if errors:
+              for rel, msg in errors:
+                  print(f"::error file={rel}::{rel}: {msg}")
+              sys.exit(1)
+
+          print(f"checked {len(paths)} added/modified file(s): all clear")
+          PY
