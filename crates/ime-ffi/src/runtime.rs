@@ -342,16 +342,29 @@ fn worker_main(
     status.store(RuntimeStatus::Failed as u8, Ordering::Release);
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            Command::DestroySession(_)
-            | Command::SetContext {
-                session_id: _,
-                surrounding: _,
-            } => {}
+            Command::DestroySession(session_id) => {
+                tracing::debug!(session_id, "ignoring destroy_session on non-Apple host");
+            }
+            Command::SetContext {
+                session_id,
+                surrounding,
+            } => {
+                tracing::debug!(
+                    session_id,
+                    has_context = surrounding.is_some(),
+                    "ignoring set_context on non-Apple host"
+                );
+            }
             Command::Handle {
-                session_id: _,
-                event: _,
+                session_id,
+                event,
                 reply,
             } => {
+                tracing::debug!(
+                    session_id,
+                    ?event,
+                    "passing through event on non-Apple host"
+                );
                 let _ = reply.send(Action::pass_through(false));
             }
             Command::Shutdown => break,
