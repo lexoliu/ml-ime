@@ -330,18 +330,112 @@ class QwenTeacher(nn.Module):
             if param.requires_grad
         }
 
-    def load_adapter_state_dict(self, state: Mapping[str, torch.Tensor]) -> None:
-        """Load a saved :meth:`adapter_state_dict` strictly into trainable parameters."""
+    def load_adapter_state_dict(
+        self,
+        state: Mapping[str, torch.Tensor],
+        *,
+        source_characters: Sequence[str] | None = None,
+        tokenizer: Any | None = None,
+    ) -> None:
+        """Load a saved :meth:`adapter_state_dict` into trainable parameters.
+
+        When *source_characters* names a strictly smaller parent emittable set
+        (#214), LoRA adapters copy strictly while ``emit_head.weight`` (plus
+        ``<eos>``) and ``residue_embed.weight`` remap trained rows by character
+        key, leaving newly added characters at their Qwen initialisation.
+        """
         trainable = {name: param for name, param in self.named_parameters() if param.requires_grad}
-        missing = set(trainable) - set(state)
-        unexpected = set(state) - set(trainable)
-        if missing or unexpected:
+        widening = (
+            source_characters is not None and tuple(source_characters) != self.vocab.characters
+        )
+        if not widening:
+            missing = set(trainable) - set(state)
+            unexpected = set(state) - set(trainable)
+            if missing or unexpected:
+                raise ValueError(
+                    f"adapter state mismatch: missing={len(missing)} unexpected={len(unexpected)}"
+                )
+            with torch.no_grad():
+                for name, param in trainable.items():
+                    src_tensor = state[name]
+                    if src_tensor.shape != param.shape:
+                        raise ValueError(
+                            f"adapter tensor {name!r} has shape {tuple(src_tensor.shape)}, "
+                            f"expected {tuple(param.shape)}; pass source_characters to widen"
+                        )
+                    param.copy_(src_tensor.to(device=param.device, dtype=param.dtype))
+            return
+
+        assert source_characters is not None
+        src = tuple(source_characters)
+        target_index = self.vocab.char_to_emit()
+        absent = [ch for ch in src if ch not in target_index]
+        if absent:
             raise ValueError(
-                f"adapter state mismatch: missing={len(missing)} unexpected={len(unexpected)}"
+                f"cannot widen teacher adapter: {len(absent)} source character(s) missing from "
+                f"target emittable set ({absent[:8]!r})"
+            )
+        vocab_keys = {"emit_head.weight", "residue_embed.weight"}
+        lora_trainable = set(trainable) - vocab_keys
+        lora_state = set(state) - vocab_keys
+        if lora_trainable != lora_state:
+            raise ValueError(
+                f"adapter LoRA mismatch during widening: "
+                f"missing={len(lora_trainable - lora_state)} "
+                f"unexpected={len(lora_state - lora_trainable)}"
+            )
+        old_head = state.get("emit_head.weight")
+        if old_head is None or old_head.shape[0] != len(src) + 1:
+            raise ValueError(
+                f"emit_head.weight has {None if old_head is None else old_head.shape[0]} rows, "
+                f"expected {len(src) + 1} for source_characters"
             )
         with torch.no_grad():
-            for name, param in trainable.items():
+            for name in lora_trainable:
+                param = trainable[name]
                 param.copy_(state[name].to(device=param.device, dtype=param.dtype))
+
+            new_positions = torch.tensor(
+                [target_index[ch] for ch in src] + [self.vocab.eos_emit_id],
+                dtype=torch.long,
+                device=self.emit_head.weight.device,
+            )
+            self.emit_head.weight.index_copy_(
+                0,
+                new_positions,
+                old_head.to(device=self.emit_head.weight.device, dtype=self.emit_head.weight.dtype),
+            )
+
+            old_res = state.get("residue_embed.weight")
+            if old_res is not None and "residue_embed.weight" in trainable:
+                if tokenizer is None:
+                    raise ValueError(
+                        "widening teacher residue_embed requires tokenizer to align residue rows"
+                    )
+                old_vocab = EmittableVocab.build(src, tokenizer)
+                if old_res.shape[0] != max(1, old_vocab.num_residue):
+                    raise ValueError(
+                        f"residue_embed.weight has {old_res.shape[0]} rows, "
+                        f"expected {max(1, old_vocab.num_residue)}"
+                    )
+                old_res_by_char = {
+                    src[emit_id]: res_idx for res_idx, (emit_id, _) in enumerate(old_vocab.residue)
+                }
+                for new_idx, (new_emit_id, _) in enumerate(self.vocab.residue):
+                    ch = self.vocab.characters[new_emit_id]
+                    if ch in old_res_by_char:
+                        self.residue_embed.weight[new_idx].copy_(
+                            old_res[old_res_by_char[ch]].to(
+                                device=self.residue_embed.weight.device,
+                                dtype=self.residue_embed.weight.dtype,
+                            )
+                        )
+        log.info(
+            "widened teacher adapter head",
+            old_emittable=len(src),
+            new_emittable=self.vocab.size,
+            added=self.vocab.size - len(src),
+        )
 
 
 def build_training_batch(
@@ -1115,6 +1209,17 @@ def write_labels_parquet(rows: Sequence[Mapping[str, Any]], out_path: Path) -> N
     tmp.replace(out_path)
 
 
+def recorded_teacher_characters(path: Path) -> tuple[str, ...] | None:
+    """The emittable character tuple recorded in a teacher checkpoint, or None."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    if not isinstance(ckpt, Mapping):
+        return None
+    raw = ckpt.get("characters")
+    if raw is None:
+        return None
+    return tuple(str(ch) for ch in raw)
+
+
 def load_teacher(
     characters: Sequence[str],
     *,
@@ -1140,7 +1245,8 @@ def load_teacher(
     if adapter_path is not None:
         ckpt = torch.load(adapter_path, map_location="cpu", weights_only=False)
         state = ckpt.get("adapter", ckpt)
-        teacher.load_adapter_state_dict(state)
+        src_chars = ckpt.get("characters") if isinstance(ckpt, Mapping) else None
+        teacher.load_adapter_state_dict(state, source_characters=src_chars, tokenizer=tokenizer)
         log.info("teacher adapter loaded", path=str(adapter_path))
     return teacher, tokenizer
 
@@ -1240,13 +1346,24 @@ def train_teacher_loop(
     start_step = 0
     if resume_path is not None and resume_path.is_file():
         ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+        ckpt_chars = ckpt.get("characters")
+        if ckpt_chars is not None and tuple(ckpt_chars) != teacher.vocab.characters:
+            raise ValueError(
+                f"resume checkpoint {resume_path} has {len(ckpt_chars)} emittable characters, "
+                f"expected {teacher.vocab.size}"
+            )
         teacher.load_adapter_state_dict(ckpt["adapter"])
         optimiser.load_state_dict(ckpt["optimiser"])
         start_step = int(ckpt["step"])
         log.info("teacher resumed", path=str(resume_path), step=start_step)
     elif init_from is not None and init_from.is_file():
         ckpt = torch.load(init_from, map_location="cpu", weights_only=False)
-        teacher.load_adapter_state_dict(ckpt.get("adapter", ckpt))
+        src_chars = ckpt.get("characters") if isinstance(ckpt, Mapping) else None
+        teacher.load_adapter_state_dict(
+            ckpt.get("adapter", ckpt),
+            source_characters=src_chars,
+            tokenizer=tokenizer,
+        )
         log.info("teacher initialised from parent", path=str(init_from))
 
     warmup = max(1, int(config.max_steps * config.warmup_fraction))
@@ -1363,14 +1480,23 @@ def deterministic_shuffle(items: list[Any], seed: int) -> list[Any]:
     return out
 
 
-def load_student_lexicon(char_table: Path) -> Any:
-    """Build the 7,322-character student :class:`~mlime.train.lexicon.Lexicon`."""
+def load_student_lexicon(
+    char_table: Path,
+    *,
+    emittable: Path | Sequence[str] | None = None,
+) -> Any:
+    """Build the student :class:`~mlime.train.lexicon.Lexicon` (default 7,322 or widened #214)."""
     from mlime.train.model import RouteAConfig
     from mlime.train.run import build_lexicon_for, load_tokenizer
     from mlime.train.spans import SpanVocab
 
     spans = SpanVocab.load()
-    return build_lexicon_for(char_table, load_tokenizer(RouteAConfig().base_model), spans)
+    return build_lexicon_for(
+        char_table,
+        load_tokenizer(RouteAConfig().base_model),
+        spans,
+        emittable=emittable,
+    )
 
 
 def _key_sample_builder(
@@ -1382,6 +1508,7 @@ def _key_sample_builder(
     syllables: Path | None = None,
     unit_initials: float = 0.0,
     unit_lexicon: Path | None = None,
+    emittable: Path | Sequence[str] | None = None,
     seed: int = 0,
 ) -> tuple[Lexicon, KeySampleBuilder]:
     """Build a key-level :class:`~mlime.train.keys.KeySampleBuilder` matching student training."""
@@ -1394,7 +1521,7 @@ def _key_sample_builder(
     from mlime.typo import SYLLABLES_RELATIVE, NoiseModel, default_typo_table
 
     spans = SpanVocab.load()
-    lexicon = load_student_lexicon(char_table)
+    lexicon = load_student_lexicon(char_table, emittable=emittable)
     arbitration = ReadingArbitration.load(spans)
     if legality is None:
         table_path = typo_table or default_typo_table()
@@ -1445,6 +1572,7 @@ def corpus_teacher_stream(
     syllables: Path | None = None,
     unit_initials: float = 0.0,
     unit_lexicon: Path | None = None,
+    emittable: Path | Sequence[str] | None = None,
     context_dropout: float = 0.30,
     seed: int = 0,
     skip_examples: int = 0,
@@ -1468,6 +1596,7 @@ def corpus_teacher_stream(
         syllables=syllables,
         unit_initials=unit_initials,
         unit_lexicon=unit_lexicon,
+        emittable=emittable,
         seed=seed,
     )
     stream = CorpusStream(samples_dir, labels_dir, builder, shards=shards, epoch=0)
@@ -1659,6 +1788,7 @@ def label_corpus_shards(
     syllables: Path | None = None,
     unit_initials: float = 0.0,
     unit_lexicon: Path | None = None,
+    emittable: Path | Sequence[str] | None = None,
     context_dropout: float = 0.25,
     seed: int = 0,
     beam: int = 8,
@@ -1677,6 +1807,7 @@ def label_corpus_shards(
     from mlime.data.shards import shard_paths
     from mlime.train.samples import interleave, read_pair
 
+    effective_emittable = emittable if emittable is not None else legality.characters
     lexicon, builder = _key_sample_builder(
         char_table,
         legality=legality,
@@ -1685,6 +1816,7 @@ def label_corpus_shards(
         syllables=syllables,
         unit_initials=unit_initials,
         unit_lexicon=unit_lexicon,
+        emittable=effective_emittable,
         seed=seed,
     )
     available = shard_paths(samples_dir, "*")

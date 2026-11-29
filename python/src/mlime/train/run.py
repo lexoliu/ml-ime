@@ -37,7 +37,13 @@ from mlime.train.e2e_model import KeyRankingConfig, RankingConfig
 from mlime.train.key_ranking import KeyRankCollator
 from mlime.train.key_teacher import TeacherVocab
 from mlime.train.keys import KeyCollator, KeyFrontConfig, KeySampleBuilder
-from mlime.train.lexicon import CandidateSpace, Lexicon, build_lexicon, read_char_readings
+from mlime.train.lexicon import (
+    CandidateSpace,
+    Lexicon,
+    build_lexicon,
+    read_char_readings,
+    read_emittable,
+)
 from mlime.train.loop import (
     Accuracy,
     Distributed,
@@ -212,9 +218,29 @@ def vocabulary_of(tokenizer: BaseTokenizer) -> dict[str, int]:
     return vocabulary
 
 
-def build_lexicon_for(char_table: Path, tokenizer: BaseTokenizer, spans: SpanVocab) -> Lexicon:
-    """Intersect the pinyin lexicon with the base model's vocabulary."""
-    return build_lexicon(read_char_readings(char_table), vocabulary_of(tokenizer), spans)
+def resolve_emittable(emittable: Path | Sequence[str] | None) -> tuple[str, ...] | None:
+    """Resolve an optional emittable file path or character sequence into a tuple."""
+    if emittable is None:
+        return None
+    if isinstance(emittable, Path):
+        return read_emittable(emittable)
+    return tuple(emittable)
+
+
+def build_lexicon_for(
+    char_table: Path,
+    tokenizer: BaseTokenizer,
+    spans: SpanVocab,
+    *,
+    emittable: Path | Sequence[str] | None = None,
+) -> Lexicon:
+    """Build the lexicon from *char_table*, the base vocabulary, and optional *emittable* set."""
+    return build_lexicon(
+        read_char_readings(char_table),
+        vocabulary_of(tokenizer),
+        spans,
+        emittable=resolve_emittable(emittable),
+    )
 
 
 @dataclass(frozen=True)
@@ -250,12 +276,18 @@ class Vocabularies:
 
     @classmethod
     def load(
-        cls, char_table: Path, base_model: str, context: QwenContextConfig | None
+        cls,
+        char_table: Path,
+        base_model: str,
+        context: QwenContextConfig | None,
+        *,
+        emittable: Path | Sequence[str] | None = None,
     ) -> Vocabularies:
         """Load the span table, both tokenizers, the lexicon, and the arbitration.
 
         *context* is the Qwen tower the run's context is read by, or None for
-        the base model's own.
+        the base model's own. *emittable* widens or fixes the emittable
+        character set (#214); omitted, uses the base tokenizer intersection.
         """
         spans = SpanVocab.load()
         tokenizer = load_tokenizer(base_model)
@@ -264,7 +296,12 @@ class Vocabularies:
             spans=spans,
             tokenizer=tokenizer,
             context_tokenizer=tokenizer if context is None else load_context_tokenizer(context),
-            lexicon=build_lexicon(readings, vocabulary_of(tokenizer), spans),
+            lexicon=build_lexicon(
+                readings,
+                vocabulary_of(tokenizer),
+                spans,
+                emittable=resolve_emittable(emittable),
+            ),
             arbitration=ReadingArbitration.load(spans),
             syllables=frozenset(
                 syllable
@@ -450,11 +487,16 @@ class CorpusLane:
     #: The character LM whose alphabet the lane's batches ship contexts in, for
     #: a key ranking stage with a teacher (S5, #298).
     key_teacher: Path | None = None
+    #: Explicit emittable character list when widened beyond the base tokenizer (#214).
+    emittable: tuple[str, ...] | None = None
 
     def open(self) -> tuple[CorpusStream, BatchCollator]:
         """Load the tables, then build this lane's stream and collator over them."""
         vocabularies = Vocabularies.load(
-            self.paths.char_table, self.base_model, self.context
+            self.paths.char_table,
+            self.base_model,
+            self.context,
+            emittable=self.emittable,
         ).with_units(self.paths.unit_lexicon)
         if self.keys is not None:
             if self.ranking is not None:

@@ -1074,7 +1074,7 @@ def test_a_fresh_run_holds_neither_initialisation_checkpoint_once_it_trains(
         arbitration=arbitration,
         syllables=frozenset(s for readings in READINGS.values() for s in readings),
     )
-    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_: vocabularies))
+    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_, **__: vocabularies))
     monkeypatch.setattr(BertConfig, "from_pretrained", classmethod(lambda cls, *_: TINY))
 
     loaded: list[weakref.ref[torch.Tensor]] = []

@@ -380,7 +380,7 @@ def test_the_kernels_count_builds_on_every_core(
         raise CountedError
 
     monkeypatch.setattr(count, "count_batches", counting)
-    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_: None))
+    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_, **__: None))
     monkeypatch.setattr(cli, "route_a_slices", lambda *_: Slices(train=("a",), held_out=()))
     (tmp_path / "char_pinyin.tsv").touch()
     result = CliRunner().invoke(cli.app, [str(arg) for arg in argv[command + 1 :]])
@@ -569,7 +569,7 @@ def test_a_key_stage_passes_its_front_to_the_count_and_the_trainer(
         raise CountedError
 
     monkeypatch.setattr(count, "count_batches", counting)
-    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_: None))
+    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_, **__: None))
     monkeypatch.setattr(cli, "route_a_slices", lambda *_: Slices(train=("a",), held_out=()))
     (tmp_path / "char_pinyin.tsv").touch()
     command = count_argv.index("mlime")

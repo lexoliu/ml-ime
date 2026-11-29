@@ -822,7 +822,7 @@ def test_a_ranking_run_trains_resumes_and_loads_for_the_search(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Through ``e2e()``: S1, S2, then S4 over S2 and its resume, loaded as the search loads it."""
-    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_: vocabularies))
+    monkeypatch.setattr(Vocabularies, "load", classmethod(lambda cls, *_, **__: vocabularies))
     monkeypatch.setattr(BertConfig, "from_pretrained", classmethod(lambda cls, *_: TINY))
     parent = parent_checkpoint(lexicon, reader_vocab, tmp_path / "parent.pt")
     samples_dir, labels_dir = corpus

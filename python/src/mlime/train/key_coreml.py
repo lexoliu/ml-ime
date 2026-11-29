@@ -652,7 +652,9 @@ def load_coreml_key_run(
 
     model = CoreMlKeyModel(directory)
     manifest = model.manifest
-    vocabularies = Vocabularies.load(char_table, manifest.base_model, None)
+    vocabularies = Vocabularies.load(
+        char_table, manifest.base_model, None, emittable=manifest.characters
+    )
     legality = vocabularies.legality()
     manifest.check_lexicon(vocabularies.lexicon)
     manifest.check_legality(legality)

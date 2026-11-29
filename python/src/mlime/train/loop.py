@@ -1259,6 +1259,7 @@ def save_checkpoint(
             "step": step,
             "model": model.state_dict(),
             model.config_key: asdict(model.config),
+            "characters": list(model.emittable_characters),
             "training": asdict(config),
             "optimiser": optimiser.state_dict(),
             "scheduler": scheduler.state_dict(),
