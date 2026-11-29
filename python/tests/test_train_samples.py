@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import random
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import polars as pl
@@ -70,14 +71,55 @@ def test_abbreviation_drops_seven_syllables_in_ten() -> None:
     assert dropped / (dropped + full) == pytest.approx(0.7, abs=0.01)
 
 
-def test_zh_initial_syllables_abbreviate_whole() -> None:
-    """`zhong` abbreviates to `zh`, never to `z`."""
+def test_zh_initial_syllables_mix_single_and_two_letter() -> None:
+    """Default abbreviation covers both single-letter z/c/s and two-letter zh/ch/sh."""
     rng = random.Random(3)
-    seen = set()
+    single_draws = two_letter_draws = 0
+    for _ in range(5_000):
+        typed = type_syllables(("zhong", "chi", "shi"), rng, ALWAYS_ABBREVIATED)
+        abbreviated = [s for s in typed if s not in {"zhong", "chi", "shi"}]
+        if not abbreviated:
+            continue
+        assert all(len(s) == 1 for s in abbreviated) or all(len(s) == 2 for s in abbreviated)
+        if len(abbreviated[0]) == 1:
+            single_draws += 1
+        else:
+            two_letter_draws += 1
+    assert single_draws / (single_draws + two_letter_draws) == pytest.approx(0.7, abs=0.02)
+
+    two_only = replace(ALWAYS_ABBREVIATED, single_letter_initials=0.0)
+    seen_two: set[str] = set()
     for _ in range(500):
-        seen.update(type_syllables(("zhong", "chi", "shi"), rng, ALWAYS_ABBREVIATED))
-    assert seen <= {"zhong", "chi", "shi", "zh", "ch", "sh"}
-    assert {"zh", "ch", "sh"} <= seen
+        seen_two.update(type_syllables(("zhong", "chi", "shi"), random.Random(3), two_only))
+    assert seen_two <= {"zhong", "chi", "shi", "zh", "ch", "sh"}
+
+    one_only = replace(ALWAYS_ABBREVIATED, abbreviate_syllable=1.0, single_letter_initials=1.0)
+    assert type_syllables(("bu", "zhi", "dao"), random.Random(0), one_only) == ("b", "z", "d")
+    assert type_syllables(("wei", "shen", "me"), random.Random(0), one_only) == ("w", "s", "m")
+    assert type_syllables(("shen", "me", "yi", "si"), random.Random(0), one_only) == (
+        "s",
+        "m",
+        "y",
+        "s",
+    )
+    assert type_syllables(("bei", "jing", "shi", "jian"), random.Random(0), one_only) == (
+        "b",
+        "j",
+        "s",
+        "j",
+    )
+    assert type_syllables(("ruan", "jian", "gong", "cheng"), random.Random(0), one_only) == (
+        "r",
+        "j",
+        "g",
+        "c",
+    )
+    assert type_syllables(("ren", "gong", "zhi", "neng"), random.Random(0), one_only) == (
+        "r",
+        "g",
+        "z",
+        "n",
+    )
 
 
 def test_a_mixed_example_is_full_then_abbreviated() -> None:
@@ -89,12 +131,19 @@ def test_a_mixed_example_is_full_then_abbreviated() -> None:
         cut = next(index for index, span in enumerate(typed) if span != syllables[index])
         cuts.add(cut)
         assert typed[:cut] == syllables[:cut]
-        assert typed[cut:] == tuple(initial(s) for s in syllables[cut:])
+        assert typed[cut:] in (
+            tuple(initial(s) for s in syllables[cut:]),
+            tuple(initial(s, single_letter=True) for s in syllables[cut:]),
+        )
     assert cuts == {1, 2, 3, 4}
 
 
 def test_a_single_syllable_sentence_is_abbreviated_whole() -> None:
-    assert type_syllables(("zhong",), random.Random(0), ALWAYS_MIXED) == ("zh",)
+    assert type_syllables(("zhong",), random.Random(0), ALWAYS_MIXED) in (("z",), ("zh",))
+    two_only = replace(ALWAYS_MIXED, single_letter_initials=0.0)
+    assert type_syllables(("zhong",), random.Random(0), two_only) == ("zh",)
+    one_only = replace(ALWAYS_MIXED, single_letter_initials=1.0)
+    assert type_syllables(("zhong",), random.Random(0), one_only) == ("z",)
 
 
 def test_full_typing_is_the_readings_unchanged() -> None:

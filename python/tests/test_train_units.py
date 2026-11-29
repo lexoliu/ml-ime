@@ -125,7 +125,7 @@ def test_the_rest_of_the_sentence_keeps_its_drawn_style() -> None:
     for _ in range(20_000):
         typed = type_syllables(SYLLABLES, rng, ALWAYS_ABBREVIATED, [(1, 3)])
         outside.update(
-            span == initial(syllable)
+            span in (initial(syllable), initial(syllable, single_letter=True))
             for span, syllable in list(zip(typed, SYLLABLES, strict=True))[3:]
         )
     assert outside[True] / sum(outside.values()) == pytest.approx(0.7, abs=0.01)
@@ -136,9 +136,11 @@ def test_a_mixed_cut_inside_a_unit_moves_to_its_start() -> None:
     typings = {type_syllables(SYLLABLES, rng, ALWAYS_MIXED, [(2, 5)]) for _ in range(2_000)}
     # A cut at 1 abbreviates from the second syllable on. The cuts 2, 3, 4 and 5
     # all leave "bei", "jing" in full -- 3 and 4 fall inside the unit (2, 5) and
-    # land on its start -- and abbreviate everything after.
+    # land on its start -- and abbreviate everything after (with both z and zh).
     assert typings == {
+        ("bei", "j", "d", "x", "z", "w"),
         ("bei", "j", "d", "x", "zh", "w"),
+        ("bei", "jing", "d", "x", "z", "w"),
         ("bei", "jing", "d", "x", "zh", "w"),
     }
 

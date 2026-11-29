@@ -45,19 +45,20 @@ MULTI_LETTER_INITIALS = ("zh", "ch", "sh")
 UNKNOWN_SPAN = "<unk>"
 
 
-def initial(syllable: str) -> str:
-    """The abbreviation of *syllable*: its initial, kept whole for zh/ch/sh.
+def initial(syllable: str, *, single_letter: bool = False) -> str:
+    """The abbreviation of *syllable*: its first letter, or ``zh``/``ch``/``sh``.
 
-    This is the one place the multi-letter initials are special-cased. Typing
-    ``z`` for ``zhong`` is legal and the decoder handles it, but nobody who means
-    to abbreviate ``zhong`` types ``z`` -- they type ``zh`` -- so the
-    augmentation must not manufacture training data that says otherwise.
+    When *single_letter* is ``True``, every syllable — including ``zh``/``ch``/``sh`` —
+    abbreviates to its single leading letter (``bzd`` for 不知道, ``wsm`` for 为什么).
+    Otherwise ``zh``/``ch``/``sh`` stay two letters. Both forms are legal under
+    :mod:`mlime.legality` and live in :data:`TYPED_SPANS_PATH`.
     """
     if not syllable:
         raise ValueError("the empty string is not a syllable")
-    for prefix in MULTI_LETTER_INITIALS:
-        if syllable.startswith(prefix):
-            return prefix
+    if not single_letter:
+        for prefix in MULTI_LETTER_INITIALS:
+            if syllable.startswith(prefix):
+                return prefix
     return syllable[0]
 
 

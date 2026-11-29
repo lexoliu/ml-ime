@@ -93,10 +93,11 @@ def test_regeneration_reproduces_the_shipped_table(tmp_path: Path) -> None:
 )
 def test_multi_letter_initials_stay_whole(syllable: str, expected: str) -> None:
     assert initial(syllable) == expected
+    assert initial(syllable, single_letter=True) == syllable[0]
 
 
 def test_every_syllable_and_every_initial_is_a_span() -> None:
-    """The two forms the augmentation actually produces must both be lookupable."""
+    """The forms the augmentation actually produces must all be lookupable."""
     source = default_syllables_path()
     if source is None:
         pytest.skip("not running from a checkout; the syllable inventory is absent")
@@ -104,6 +105,7 @@ def test_every_syllable_and_every_initial_is_a_span() -> None:
     for syllable in read_syllables(source):
         assert syllable in spans
         assert initial(syllable) in spans
+        assert initial(syllable, single_letter=True) in spans
 
 
 def test_a_malformed_inventory_is_refused() -> None:
