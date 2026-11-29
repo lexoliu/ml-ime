@@ -21,6 +21,13 @@ final class MlImeController: IMKInputController {
     /// Tracks whether a bare Shift press is in progress (no other key pressed).
     @MainActor private var bareShiftPending = false
 
+    /// Last valid non-zero caret anchor rect for fallback when a host returns `.zero`.
+    @MainActor private var lastValidAnchor: NSRect?
+
+    override func recognizedEvents(_ sender: Any!) -> Int {
+        Int(NSEvent.EventTypeMask.keyDown.rawValue | NSEvent.EventTypeMask.flagsChanged.rawValue)
+    }
+
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         nonisolated(unsafe) let me = self
@@ -216,6 +223,70 @@ final class MlImeController: IMKInputController {
         bridge.setSurroundingContext(text, for: sender as AnyObject?)
     }
 
+    /// Resolve a reliable screen-space caret rectangle from *client*.
+    ///
+    /// Queries `attributes(forCharacterIndex:lineHeightRectangle:)` first (the
+    /// IMK method supported by Ghostty, Safari, and standard AppKit views),
+    /// then falls back to `firstRect(forCharacterRange:actualRange:)` at the
+    /// marked, selected, and zero ranges. Hosts that still report `.zero`
+    /// reuse the last valid anchor or fall back near the cursor so the panel
+    /// never jumps to screen origin `(0, 0)` behind the Dock (#367).
+    @MainActor
+    private func caretAnchorRect(for client: IMKTextInput) -> NSRect {
+        func isUsable(_ rect: NSRect) -> Bool {
+            guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                  rect.size.width.isFinite, rect.size.height.isFinite
+            else { return false }
+            if rect.origin == .zero && rect.size == .zero {
+                return false
+            }
+            // Reject degenerate (0, 0, w, h) with tiny or zero height that
+            // some hosts emit when the field is unfocused or unmeasured.
+            if rect.origin.x == 0 && rect.origin.y == 0 && rect.size.height <= 1 {
+                return false
+            }
+            return NSScreen.screens.contains { $0.frame.insetBy(dx: -8, dy: -8).contains(rect.origin) }
+        }
+
+        let marked = client.markedRange()
+        let selected = client.selectedRange()
+        let primaryIndex = marked.location != NSNotFound
+            ? marked.location
+            : (selected.location != NSNotFound ? selected.location : 0)
+
+        for idx in [primaryIndex, 0] {
+            var lineRect = NSRect.zero
+            _ = client.attributes(forCharacterIndex: idx, lineHeightRectangle: &lineRect)
+            if isUsable(lineRect) {
+                lastValidAnchor = lineRect
+                return lineRect
+            }
+        }
+
+        var ranges: [NSRange] = []
+        if marked.location != NSNotFound {
+            ranges.append(NSRange(location: marked.location, length: 0))
+        }
+        if selected.location != NSNotFound {
+            ranges.append(NSRange(location: selected.location, length: 0))
+        }
+        ranges.append(NSRange(location: 0, length: 0))
+
+        for range in ranges {
+            let rect = client.firstRect(forCharacterRange: range, actualRange: nil)
+            if isUsable(rect) {
+                lastValidAnchor = rect
+                return rect
+            }
+        }
+
+        if let saved = lastValidAnchor {
+            return saved
+        }
+        let mouse = NSEvent.mouseLocation
+        return NSRect(x: mouse.x, y: mouse.y, width: 1, height: 18)
+    }
+
     @MainActor
     private func apply(_ action: ImeAction, to sender: Any?) {
         guard let client = sender as? IMKTextInput else {
@@ -239,17 +310,7 @@ final class MlImeController: IMKInputController {
             let caret = NSRange(location: marked.utf16.count, length: 0)
             client.setMarkedText(styled, selectionRange: caret, replacementRange: notFound)
 
-            let markedRange = client.markedRange()
-            let anchorRange: NSRange
-            if markedRange.location != NSNotFound {
-                anchorRange = NSRange(location: markedRange.location, length: 0)
-            } else {
-                let selected = client.selectedRange()
-                anchorRange = selected.location != NSNotFound
-                    ? NSRange(location: selected.location, length: 0)
-                    : NSRange(location: 0, length: 0)
-            }
-            let anchor = client.firstRect(forCharacterRange: anchorRange, actualRange: nil)
+            let anchor = caretAnchorRect(for: client)
 
             let weakClient = sender as AnyObject?
             Self.panel?.update(

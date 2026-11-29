@@ -206,9 +206,12 @@ fn worker_main(
 
     use crate::controller::Controller;
 
-    // Dev-selected shipping weights for s6-soup-3way (`notes/large-teacher-distillation.md`).
-    const DEFAULT_BETA: f64 = 2.0;
-    const DEFAULT_GAMMA: f64 = 0.5;
+    // Shipping weights for s6-soup-3way: beta = 1.0 matches full-pinyin dev
+    // selection (`notes/large-teacher-distillation.md`), and gamma = 1.5 keeps
+    // genuine typos corrected without letting typo-bent extra syllables beat
+    // exact full pinyin (e.g. `nihao` -> 你好 rather than 你很好, #367).
+    const DEFAULT_BETA: f64 = 1.0;
+    const DEFAULT_GAMMA: f64 = 1.5;
     const DEFAULT_ARC_PRIOR: f64 = 4.0;
     const BEAM_WIDTH: usize = 8;
 

@@ -18,7 +18,7 @@ final class CandidatePanel {
             backing: .buffered,
             defer: false
         )
-        panel.level = .popUpMenu
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 1)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -79,11 +79,30 @@ final class CandidatePanel {
         }
 
         markedLabel.stringValue = markedText
+        let screen = NSScreen.screens.first { $0.frame.contains(anchor.origin) } ?? NSScreen.main
+        let visibleWidth = screen?.visibleFrame.width ?? 1440
+        let maxWidth = min(640, visibleWidth * 0.65)
+        let innerMaxWidth = max(maxWidth - 20, 120)
+        markedLabel.preferredMaxLayoutWidth = innerMaxWidth
+
+        candidateRow.orientation = .horizontal
+        candidateRow.alignment = .centerY
+        candidateRow.spacing = 6
         rebuildCandidates(candidates, highlighted: highlighted)
 
         stack.layoutSubtreeIfNeeded()
-        let fit = stack.fittingSize
-        let size = NSSize(width: max(fit.width, 96), height: max(fit.height, 44))
+        var fit = stack.fittingSize
+        if fit.width > maxWidth {
+            candidateRow.orientation = .vertical
+            candidateRow.alignment = .leading
+            candidateRow.spacing = 2
+            stack.layoutSubtreeIfNeeded()
+            fit = stack.fittingSize
+        }
+        let size = NSSize(
+            width: min(max(fit.width, 96), maxWidth),
+            height: max(fit.height, 44)
+        )
         let origin = placedOrigin(size: size, anchor: anchor)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         if !panel.isVisible {
@@ -190,6 +209,9 @@ final class CandidatePanel {
         }
         if y + size.height > bounds.maxY {
             y = bounds.maxY - size.height
+        }
+        if y < bounds.minY {
+            y = bounds.minY
         }
         return NSPoint(x: x, y: y)
     }
