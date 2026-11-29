@@ -69,6 +69,71 @@ TEACHER_LORA_TARGETS: tuple[str, ...] = (
 #: Separator between context, raw keystrokes, and the one-hanzi-per-token output.
 FIELD_SEP = "\t"
 
+#: Default held-out shards matching ``kaggle/e2e/kernel.py`` (#361).
+DEFAULT_HELD_OUT_SHARDS: tuple[str, ...] = (
+    "bilibili-00001.parquet",
+    "dialogue-00001.parquet",
+    "douyin-00001.parquet",
+    "moegirl-00001.parquet",
+    "news-00001.parquet",
+    "wiki-00001.parquet",
+)
+
+
+@dataclass
+class TeacherStreamState:
+    """Mutable corpus stream position persisted in teacher checkpoints for O(1) resume (#361)."""
+
+    epoch: int = 0
+    shard: int = 0
+    row: int = -1
+
+    def as_record(self) -> dict[str, int]:
+        """Plain JSON/checkpoint-friendly dictionary."""
+        return {"epoch": self.epoch, "shard": self.shard, "row": self.row}
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> TeacherStreamState:
+        """Restore a state written by :meth:`as_record`."""
+        epoch = record.get("epoch")
+        shard = record.get("shard")
+        row = record.get("row")
+        if not (isinstance(epoch, int) and isinstance(shard, int) and isinstance(row, int)):
+            raise TypeError(f"stream_cursor fields must be ints, got {record!r}")
+        if epoch < 0 or shard < 0 or row < -1:
+            raise ValueError(f"invalid stream_cursor {record!r}")
+        return cls(epoch=epoch, shard=shard, row=row)
+
+
+def select_training_shards(
+    samples_dir: Path,
+    *,
+    shards: Sequence[str] | None = None,
+    held_out: Sequence[str] | None = None,
+) -> list[Path]:
+    """Return interleaved sample shard paths with optional allowlist and held-out exclusion."""
+    from mlime.data.shards import shard_paths
+    from mlime.train.samples import interleave
+
+    available = shard_paths(samples_dir, "*")
+    if not available:
+        raise FileNotFoundError(f"no sample shards under {samples_dir}")
+    held = set(held_out) if held_out else set()
+    if shards is not None:
+        wanted = set(shards)
+        overlap = wanted & held
+        if overlap:
+            raise ValueError(f"shards both selected and held out: {sorted(overlap)}")
+        selected = [p for p in available if p.name in wanted]
+        missing = wanted - {p.name for p in selected}
+        if missing:
+            raise FileNotFoundError(f"no such shards under {samples_dir}: {sorted(missing)}")
+    else:
+        selected = [p for p in available if p.name not in held]
+    if not selected:
+        raise ValueError(f"no training shards left under {samples_dir} after held-out filtering")
+    return interleave(selected)
+
 
 @dataclass(frozen=True)
 class EmittableVocab:
@@ -1163,6 +1228,55 @@ def label_records_batch(
     return rows_out
 
 
+@torch.no_grad()
+def score_candidate_records_batch(
+    teacher: QwenTeacher,
+    tokenizer: Any,
+    records: Sequence[tuple[str, str | None, str, str, list[int], list[str], list[list[int]]]],
+    *,
+    top_k_t1: int = 32,
+    score_batch_size: int = 64,
+) -> list[dict[str, Any]]:
+    """Prefill once and score pre-generated student candidates without 27B beam decode (#361).
+
+    Each item of *records* is
+    ``(record_id, context, keys, gold_text, gold_emit_ids, cand_texts, cand_emit_ids)``.
+    """
+    if not records:
+        return []
+    prefill = _prefill_prompts(
+        teacher, tokenizer, [(ctx, keys) for _, ctx, keys, _, _, _, _ in records]
+    )
+    scored_batch = _score_candidates_and_t1_from_prefill(
+        teacher,
+        tokenizer,
+        prefill,
+        [gold_ids for _, _, _, _, gold_ids, _, _ in records],
+        [cand_ids for _, _, _, _, _, _, cand_ids in records],
+        top_k_t1=top_k_t1,
+        score_batch_size=score_batch_size,
+    )
+    rows_out: list[dict[str, Any]] = []
+    for (rec_id, ctx, keys, text, _gold_ids, cand_texts, _cand_ids), (
+        t1_ids,
+        t1_lps,
+        cand_scores,
+    ) in zip(records, scored_batch, strict=True):
+        rows_out.append(
+            {
+                "id": rec_id,
+                "context": ctx,
+                "keys": keys,
+                "text": text,
+                "t1_ids": t1_ids,
+                "t1_log_probs": t1_lps,
+                "candidates": cand_texts,
+                "candidate_scores": cand_scores,
+            }
+        )
+    return rows_out
+
+
 @dataclass(frozen=True)
 class TeacherTrainConfig:
     """Hyperparameters for LoRA fine-tuning of the Qwen3.8-27B teacher (#191)."""
@@ -1220,6 +1334,17 @@ def recorded_teacher_characters(path: Path) -> tuple[str, ...] | None:
     return tuple(str(ch) for ch in raw)
 
 
+def recorded_teacher_stream_state(path: Path) -> TeacherStreamState | None:
+    """The stream cursor recorded in a teacher checkpoint, or None for legacy checkpoints."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    if not isinstance(ckpt, Mapping):
+        return None
+    raw = ckpt.get("stream_cursor")
+    if not isinstance(raw, Mapping):
+        return None
+    return TeacherStreamState.from_record(raw)
+
+
 def load_teacher(
     characters: Sequence[str],
     *,
@@ -1259,21 +1384,22 @@ def save_teacher_checkpoint(
     config: TeacherTrainConfig,
     *,
     filename: str = "teacher-checkpoint.pt",
+    stream_state: TeacherStreamState | None = None,
 ) -> Path:
     """Atomically write a compact resumable teacher checkpoint (~0.6 GB)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / filename
     tmp = path.with_suffix(".pt.tmp")
-    torch.save(
-        {
-            "step": step,
-            "config": asdict(config),
-            "adapter": teacher.adapter_state_dict(),
-            "optimiser": optimiser.state_dict(),
-            "characters": teacher.vocab.characters,
-        },
-        tmp,
-    )
+    payload: dict[str, Any] = {
+        "step": step,
+        "config": asdict(config),
+        "adapter": teacher.adapter_state_dict(),
+        "optimiser": optimiser.state_dict(),
+        "characters": teacher.vocab.characters,
+    }
+    if stream_state is not None:
+        payload["stream_cursor"] = stream_state.as_record()
+    torch.save(payload, tmp)
     tmp.replace(path)
     return path
 
@@ -1326,6 +1452,7 @@ def train_teacher_loop(
     *,
     resume_path: Path | None = None,
     init_from: Path | None = None,
+    stream_state: TeacherStreamState | None = None,
 ) -> dict[str, Any]:
     """Resumable LoRA training loop over ``(context, keys, target_text)`` triples.
 
@@ -1459,10 +1586,18 @@ def train_teacher_loop(
             )
 
         if step % config.checkpoint_every == 0 and step < config.max_steps:
-            save_teacher_checkpoint(out_dir, teacher, optimiser, step, config)
+            save_teacher_checkpoint(
+                out_dir, teacher, optimiser, step, config, stream_state=stream_state
+            )
 
     final_path = save_teacher_checkpoint(
-        out_dir, teacher, optimiser, step, config, filename="teacher-final.pt"
+        out_dir,
+        teacher,
+        optimiser,
+        step,
+        config,
+        filename="teacher-final.pt",
+        stream_state=stream_state,
     )
     return {
         "steps": step,
@@ -1567,6 +1702,7 @@ def corpus_teacher_stream(
     char_table: Path,
     *,
     shards: Sequence[str] | None = None,
+    held_out: Sequence[str] | None = None,
     typos: bool = True,
     typo_table: Path | None = None,
     syllables: Path | None = None,
@@ -1576,6 +1712,9 @@ def corpus_teacher_stream(
     context_dropout: float = 0.30,
     seed: int = 0,
     skip_examples: int = 0,
+    skip_shards: int = 0,
+    start_cursor: TeacherStreamState | None = None,
+    state_out: TeacherStreamState | None = None,
     shuffle_buffer: int = 4096,
 ) -> Iterable[tuple[str | None, str, str]]:
     """Stream ``(context, raw_keys, target_text)`` triples from corpus shards.
@@ -1583,12 +1722,16 @@ def corpus_teacher_stream(
     Reuses :class:`~mlime.train.samples.CorpusStream` and
     :class:`~mlime.train.keys.KeySampleBuilder` so typing styles (55/25/20),
     key-level typos, unit-initials, and interleaved shard order match the
-    key-level student's training distribution. *skip_examples* fast-forwards
-    past examples already consumed by a resumed run.
+    key-level student's training distribution. *start_cursor* or *skip_shards*
+    jumps directly to the target shard/row in O(1) without linearly re-walking
+    earlier shards (#361); *skip_examples* remains supported for legacy
+    checkpoints without a persisted cursor.
     """
     from mlime.train.keys import KeyExample
-    from mlime.train.samples import CorpusStream
+    from mlime.train.samples import CorpusStream, StreamCursor
 
+    if skip_shards < 0:
+        raise ValueError(f"skip_shards must be non-negative, got {skip_shards}")
     lexicon, builder = _key_sample_builder(
         char_table,
         typos=typos,
@@ -1599,15 +1742,48 @@ def corpus_teacher_stream(
         emittable=emittable,
         seed=seed,
     )
-    stream = CorpusStream(samples_dir, labels_dir, builder, shards=shards, epoch=0)
-    rng = random.Random(seed + 1_000_003)
-    shuf_rng = random.Random(seed + 2_000_003)
+    selected = select_training_shards(samples_dir, shards=shards, held_out=held_out)
+    stream = CorpusStream(
+        samples_dir,
+        labels_dir,
+        builder,
+        shards=[path.name for path in selected],
+        epoch=0,
+    )
+    start_epoch = 0
+    start_after: StreamCursor | None = None
+    if start_cursor is not None:
+        start_epoch = start_cursor.epoch
+        if start_cursor.row >= 0:
+            start_after = StreamCursor(shard=start_cursor.shard, row=start_cursor.row)
+        elif start_cursor.shard > 0:
+            prev = start_cursor.shard - 1
+            while prev >= 0 and stream.rows[prev] == 0:
+                prev -= 1
+            if prev >= 0:
+                start_after = StreamCursor(shard=prev, row=stream.rows[prev] - 1)
+    elif skip_shards > 0:
+        n_shards = len(stream.shards)
+        start_epoch = skip_shards // n_shards
+        start_shard = skip_shards % n_shards
+        if start_shard > 0:
+            prev = start_shard - 1
+            while prev >= 0 and stream.rows[prev] == 0:
+                prev -= 1
+            if prev >= 0:
+                start_after = StreamCursor(shard=prev, row=stream.rows[prev] - 1)
+
+    rng = random.Random(seed + 1_000_003 + start_epoch * 9973)
+    shuf_rng = random.Random(seed + 2_000_003 + start_epoch * 9973)
     buf: list[tuple[str | None, str, str]] = []
     seen = 0
-    epoch = 0
+    epoch = start_epoch
+    first_pass = True
     while True:
         stream.set_epoch(epoch)
-        for ex in stream:
+        after = start_after if first_pass else None
+        first_pass = False
+        for ex, cursor in stream.positioned(after=after):
             if not isinstance(ex, KeyExample):
                 raise TypeError(f"expected KeyExample from KeySampleBuilder, got {type(ex)}")
             drop_ctx = ex.context is None or rng.random() < context_dropout
@@ -1618,6 +1794,10 @@ def corpus_teacher_stream(
             if shuffle_buffer <= 1:
                 seen += 1
                 if seen > skip_examples:
+                    if state_out is not None:
+                        state_out.epoch = epoch
+                        state_out.shard = cursor.shard
+                        state_out.row = cursor.row
                     yield item
             elif len(buf) < shuffle_buffer:
                 buf.append(item)
@@ -1627,6 +1807,10 @@ def corpus_teacher_stream(
                 buf[pick] = item
                 seen += 1
                 if seen > skip_examples:
+                    if state_out is not None:
+                        state_out.epoch = epoch
+                        state_out.shard = cursor.shard
+                        state_out.row = cursor.row
                     yield out_item
         epoch += 1
 
@@ -1783,6 +1967,7 @@ def label_corpus_shards(
     out_dir: Path,
     *,
     shards: Sequence[str] | None = None,
+    held_out: Sequence[str] | None = None,
     typos: bool = True,
     typo_table: Path | None = None,
     syllables: Path | None = None,
@@ -1804,8 +1989,7 @@ def label_corpus_shards(
     Supports both shard-level and mid-shard resumability via incremental
     ``.part-*.parquet`` checkpoints flushed every *checkpoint_every_rows* rows.
     """
-    from mlime.data.shards import shard_paths
-    from mlime.train.samples import interleave, read_pair
+    from mlime.train.samples import read_pair
 
     effective_emittable = emittable if emittable is not None else legality.characters
     lexicon, builder = _key_sample_builder(
@@ -1819,13 +2003,7 @@ def label_corpus_shards(
         emittable=effective_emittable,
         seed=seed,
     )
-    available = shard_paths(samples_dir, "*")
-    if shards is not None:
-        wanted = set(shards)
-        selected = [p for p in available if p.name in wanted]
-    else:
-        selected = available
-    selected = interleave(selected)
+    selected = select_training_shards(samples_dir, shards=shards, held_out=held_out)
 
     char_to_emit = teacher.vocab.char_to_emit()
     teacher.eval()
@@ -1930,6 +2108,166 @@ def label_corpus_shards(
         elapsed = time.monotonic() - t0
         log.info(
             "teacher label shard written",
+            shard=shard_path.name,
+            rows=shard_total,
+            sec_per_rec=round(elapsed / max(1, labelled_new), 3),
+        )
+
+    return {
+        "written_shards": written_shards,
+        "skipped_shards": skipped_shards,
+        "total_rows": total_rows,
+    }
+
+
+def label_candidates_shards(
+    teacher: QwenTeacher,
+    tokenizer: Any,
+    candidates_dir: Path,
+    out_dir: Path,
+    *,
+    shards: Sequence[str] | None = None,
+    top_k_t1: int = 32,
+    max_per_shard: int | None = None,
+    batch_records: int = 32,
+    score_batch_size: int = 128,
+    checkpoint_every_rows: int = 1000,
+) -> dict[str, Any]:
+    """Score Stage A student beam Parquet shards directly with the 27B teacher (#361).
+
+    Skips autoregressive teacher beam decoding entirely: prefills each prompt
+    once and scores gold + pre-generated student beam candidates in batched
+    teacher-forced passes, writing the exact S5 Parquet schema consumed by
+    ``mlime train distill-keys``. Resumable at both shard and mid-shard levels.
+    """
+    available = sorted(p for p in candidates_dir.glob("*.parquet") if not p.name.startswith("."))
+    if not available:
+        raise FileNotFoundError(f"no candidate parquet shards found under {candidates_dir}")
+    if shards is not None:
+        wanted = set(shards)
+        selected = [p for p in available if p.name in wanted]
+        missing = wanted - {p.name for p in selected}
+        if missing:
+            raise FileNotFoundError(
+                f"no such candidate shards under {candidates_dir}: {sorted(missing)}"
+            )
+    else:
+        selected = available
+
+    char_to_emit = teacher.vocab.char_to_emit()
+    teacher.eval()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written_shards = 0
+    skipped_shards = 0
+    total_rows = 0
+    step_size = max(1, batch_records)
+    flush_rows = max(1, checkpoint_every_rows)
+
+    for shard_path in selected:
+        out_pq = out_dir / shard_path.name
+        if out_pq.is_file():
+            skipped_shards += 1
+            log.info("teacher candidate shard skipped (exists)", shard=shard_path.name)
+            continue
+
+        part_prefix = f".{shard_path.stem}.part-"
+        existing_parts = sorted(out_dir.glob(f"{part_prefix}*.parquet"))
+        done_ids: set[str] = set()
+        for part in existing_parts:
+            col = pq.read_table(part, columns=["id"]).column("id").to_pylist()
+            done_ids.update(str(x) for x in col)
+        if done_ids:
+            log.info(
+                "teacher candidate shard resumed",
+                shard=shard_path.name,
+                parts=len(existing_parts),
+                done=len(done_ids),
+            )
+
+        raw_rows = pq.read_table(shard_path).to_pylist()
+        work_items: list[
+            tuple[int, str, str | None, str, str, list[int], list[str], list[list[int]]]
+        ] = []
+        eligible_seen = 0
+        for raw in raw_rows:
+            rec_id = str(raw["id"])
+            ctx_raw = raw.get("context")
+            ctx = None if ctx_raw is None else str(ctx_raw)
+            keys = str(raw["keys"])
+            text = str(raw["text"])
+            if not text or not all(ch in char_to_emit for ch in text):
+                continue
+            eligible_seen += 1
+            if rec_id not in done_ids:
+                gold_ids = [char_to_emit[ch] for ch in text]
+                cand_texts: list[str] = [text]
+                cand_ids: list[list[int]] = [gold_ids]
+                seen_cands: set[str] = {text}
+                for cand in raw.get("candidates") or ():
+                    cand_s = str(cand)
+                    if (
+                        cand_s
+                        and cand_s not in seen_cands
+                        and all(ch in char_to_emit for ch in cand_s)
+                    ):
+                        seen_cands.add(cand_s)
+                        cand_texts.append(cand_s)
+                        cand_ids.append([char_to_emit[ch] for ch in cand_s])
+                sort_len = len(encode_prompt(tokenizer, ctx, keys)) + len(text)
+                work_items.append(
+                    (sort_len, rec_id, ctx, keys, text, gold_ids, cand_texts, cand_ids)
+                )
+            if max_per_shard is not None and eligible_seen >= max_per_shard:
+                break
+
+        work_items.sort(key=lambda item: item[0])
+        part_paths = list(existing_parts)
+        next_part_idx = len(part_paths)
+        part_rows: list[dict[str, Any]] = []
+        labelled_new = 0
+        t0 = time.monotonic()
+
+        for start in range(0, len(work_items), step_size):
+            batch = [
+                (rec_id, ctx, keys, text, gold_ids, cand_texts, cand_ids)
+                for _, rec_id, ctx, keys, text, gold_ids, cand_texts, cand_ids in work_items[
+                    start : start + step_size
+                ]
+            ]
+            rows = score_candidate_records_batch(
+                teacher,
+                tokenizer,
+                batch,
+                top_k_t1=top_k_t1,
+                score_batch_size=score_batch_size,
+            )
+            part_rows.extend(rows)
+            labelled_new += len(rows)
+            if len(part_rows) >= flush_rows:
+                part_path = out_dir / f"{part_prefix}{next_part_idx:05d}.parquet"
+                write_labels_parquet(part_rows, part_path)
+                part_paths.append(part_path)
+                next_part_idx += 1
+                part_rows.clear()
+                elapsed = time.monotonic() - t0
+                log.info(
+                    "teacher candidate shard checkpoint",
+                    shard=shard_path.name,
+                    done=len(done_ids) + labelled_new,
+                    total=len(done_ids) + len(work_items),
+                    sec_per_rec=round(elapsed / max(1, labelled_new), 3),
+                )
+
+        if part_paths:
+            _merge_label_parts(part_paths, part_rows, out_pq)
+        else:
+            write_labels_parquet(part_rows, out_pq)
+        shard_total = len(done_ids) + labelled_new
+        written_shards += 1
+        total_rows += shard_total
+        elapsed = time.monotonic() - t0
+        log.info(
+            "teacher candidate shard written",
             shard=shard_path.name,
             rows=shard_total,
             sec_per_rec=round(elapsed / max(1, labelled_new), 3),
