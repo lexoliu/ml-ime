@@ -112,6 +112,11 @@ class Augmentation:
     initials whole, however the rest of the sentence is typed. It needs the
     matcher that finds the units (:class:`~mlime.train.units.UnitMatcher`), and
     the builder refuses one without the other.
+
+    ``single_letter_initials`` is the per-example probability that abbreviated
+    ``zh``/``ch``/``sh`` syllables drop to a single letter (``z``/``c``/``s``, as
+    in ``bzd``/``wsm``/``smys``) instead of keeping two letters. Drawn once per
+    abbreviated example so retroflex style stays consistent within an utterance.
     """
 
     full: float = 0.55
@@ -120,6 +125,7 @@ class Augmentation:
     abbreviate_syllable: float = 0.7
     typos: bool = False
     unit_initials: float = 0.0
+    single_letter_initials: float = 0.7
 
     def __post_init__(self) -> None:
         total = self.full + self.abbreviated + self.mixed
@@ -170,26 +176,31 @@ def type_syllables(
     in_unit = [False] * len(syllables)
     for start, end in held:
         in_unit[start:end] = [True] * (end - start)
+    single_letter = (
+        (style != "full" or bool(held))
+        and augmentation.single_letter_initials > 0.0
+        and rng.random() < augmentation.single_letter_initials
+    )
     if style == "full":
         return tuple(
-            initial(syllable) if abbreviate else syllable
+            initial(syllable, single_letter=single_letter) if abbreviate else syllable
             for syllable, abbreviate in zip(syllables, in_unit, strict=True)
         )
     if style == "abbreviated":
         return tuple(
-            initial(syllable)
+            initial(syllable, single_letter=single_letter)
             if abbreviate or rng.random() < augmentation.abbreviate_syllable
             else syllable
             for syllable, abbreviate in zip(syllables, in_unit, strict=True)
         )
     if len(syllables) == 1:
-        return (initial(syllables[0]),)
+        return (initial(syllables[0], single_letter=single_letter),)
     cut = rng.randrange(1, len(syllables))
     for start, end in held:
         if start < cut < end:
             cut = start
     return tuple(
-        initial(syllable) if abbreviate or at >= cut else syllable
+        initial(syllable, single_letter=single_letter) if abbreviate or at >= cut else syllable
         for at, (syllable, abbreviate) in enumerate(zip(syllables, in_unit, strict=True))
     )
 
