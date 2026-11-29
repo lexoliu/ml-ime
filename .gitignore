@@ -10,6 +10,8 @@ __pycache__/
 /python/data/
 macos/ContextProbe/.build/
 macos/ContextProbe/build/
+macos/MlIme/.build/
+macos/MlIme/build/
 /.resume-brief.md
 # Fixture graphs and weights: published by python/scripts/publish_fixtures.py,
 # pinned in crates/ime-fixtures/fixtures.json.

@@ -37,6 +37,7 @@ table does not load, so an export and the decoder always move together.
 | `crates/ime-ngram` | the trigram: baseline and transition |
 | `crates/ime-lm` | the character LM as a stateful transition over ONNX Runtime, weights shared across threads |
 | `crates/ime-neural` | inference for the context encoder and the fill decoder |
+| `crates/ime-ffi` | C ABI and input-method controller over `ime-session` for platform shells |
 | `crates/ime-eval` | evaluation sets, slices and metrics |
 | `crates/ime-cli` | the command line: `fused-eval`, `train-ngram`, and the rest |
 | `crates/ime-corpus`, `ime-g2p`, `ime-synth` | corpus fetching, dual pinyin annotation, grounded synthesis of slang usage |
@@ -44,6 +45,7 @@ table does not load, so an export and the decoder always move together.
 | `kaggle/`, `colab/` | the training kernels and the Colab launcher; `kaggle/README.md` |
 | `notes/` | the record |
 | `macos/ContextProbe` | the accessibility probe for reading the host application's text |
+| `macos/MlIme` | the macOS InputMethodKit input method shell over `ime-ffi` |
 | `data/` | everything generated or downloaded: eval sets, score files, models, exports, run outputs; never committed |
 
 ## Measurement
