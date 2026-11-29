@@ -42,6 +42,7 @@ rm -rf "${BUNDLE}"
 mkdir -p "${BUNDLE}/Contents/MacOS" "${BUNDLE}/Contents/Resources"
 cp ".build/release/${APP_NAME}" "${BUNDLE}/Contents/MacOS/${APP_NAME}"
 cp "Resources/Info.plist" "${BUNDLE}/Contents/Info.plist"
+cp -R "Resources/en.lproj" "Resources/zh-Hans.lproj" "${BUNDLE}/Contents/Resources/"
 swift Tools/make-icon.swift "${BUNDLE}/Contents/Resources/mlime.pdf"
 
 codesign --force --sign - --timestamp=none --deep "${BUNDLE}"
@@ -58,11 +59,13 @@ if [[ "${INSTALL}" -eq 1 ]]; then
     rm -rf "${INSTALL_DIR}/${APP_NAME}.app"
     cp -R "${BUNDLE}" "${INSTALL_DIR}/${APP_NAME}.app"
 
-    # Ensure the parent bundle source is enabled in com.apple.inputsources (#83).
+    # Write both Input Mode and parent Keyboard Input Method entries (#83, #367).
+    INPUT_MODE="${BUNDLE_ID}.pinyin"
     if ! defaults read com.apple.inputsources AppleEnabledThirdPartyInputSources 2>/dev/null \
         | grep -q "${BUNDLE_ID}"; then
-        defaults write com.apple.inputsources AppleEnabledThirdPartyInputSources \
-            -array-add "{\"Bundle ID\"=\"${BUNDLE_ID}\"; \"InputSourceKind\"=\"Keyboard Input Method\";}"
+        defaults write com.apple.inputsources AppleEnabledThirdPartyInputSources -array-add \
+            "{\"Bundle ID\"=\"${BUNDLE_ID}\"; \"Input Mode\"=\"${INPUT_MODE}\"; \"InputSourceKind\"=\"Input Mode\";}" \
+            "{\"Bundle ID\"=\"${BUNDLE_ID}\"; \"InputSourceKind\"=\"Keyboard Input Method\";}"
     fi
 
     open "${INSTALL_DIR}/${APP_NAME}.app"
