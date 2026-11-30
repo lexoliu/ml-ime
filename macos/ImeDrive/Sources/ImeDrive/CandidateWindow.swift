@@ -37,29 +37,51 @@ enum CandidateWindow {
         return value as? T
     }
 
-    private static func rectValue(_ element: AXUIElement, _ name: String) -> CGRect? {
+    private static func pointValue(_ element: AXUIElement, _ name: String) -> CGPoint? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success,
             let value
         else { return nil }
         let axValue = value as! AXValue
-        var rect = CGRect.zero
-        guard AXValueGetType(axValue) == .cgRect, AXValueGetValue(axValue, .cgRect, &rect)
+        var point = CGPoint.zero
+        guard AXValueGetType(axValue) == .cgPoint, AXValueGetValue(axValue, .cgPoint, &point)
         else { return nil }
-        return rect
+        return point
+    }
+
+    private static func sizeValue(_ element: AXUIElement, _ name: String) -> CGSize? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success,
+            let value
+        else { return nil }
+        let axValue = value as! AXValue
+        var size = CGSize.zero
+        guard AXValueGetType(axValue) == .cgSize, AXValueGetValue(axValue, .cgSize, &size)
+        else { return nil }
+        return size
     }
 
     private static func frame(of element: AXUIElement) -> CGRect? {
-        guard let position = rectValue(element, kAXPositionAttribute),
-            let size = rectValue(element, kAXSizeAttribute)
+        guard let origin = pointValue(element, kAXPositionAttribute),
+            let size = sizeValue(element, kAXSizeAttribute)
         else { return nil }
-        return CGRect(origin: position.origin, size: size.size)
+        return CGRect(origin: origin, size: size)
     }
 
-    /// Every text-bearing leaf of *element*, in accessibility order.
+    /// Every visible text-bearing leaf of *element*, in accessibility order.
+    /// Skips virtualized offscreen candidate buttons (macOS 26 TextInputUI
+    /// exposes offscreen AXButton rows with zero AXSize).
     private static func collect(_ element: AXUIElement, into strings: inout [String], depth: Int) {
         if depth > 8 || strings.count > 200 { return }
-        if role(of: element) == "AXMenuBar" || role(of: element) == "AXMenu" { return }
+        let r = role(of: element)
+        if r == "AXMenuBar" || r == "AXMenu" { return }
+        if r == "AXButton" || r == "AXStaticText" {
+            if let size = sizeValue(element, kAXSizeAttribute),
+                size.width <= 0 || size.height <= 0
+            {
+                return
+            }
+        }
         for attributeName in [kAXValueAttribute, kAXTitleAttribute] {
             if let text = attribute(element, attributeName, as: String.self), !text.isEmpty {
                 strings.append(text)
