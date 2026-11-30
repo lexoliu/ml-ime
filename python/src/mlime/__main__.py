@@ -3043,7 +3043,9 @@ def train_generate_beams(
         syllables=inventory,
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, _ = load_key_model(checkpoint, vocabularies.lexicon, device)
+    model, _ = load_key_model(
+        checkpoint, vocabularies.lexicon, device, char_table=table, allow_widen=True
+    )
     collator = build_key_collator(
         vocabularies.spans,
         vocabularies.lexicon,
