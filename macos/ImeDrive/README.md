@@ -88,12 +88,25 @@ unattended.
   network-backed cloud candidates can arrive and update the panel. Defaults
   are engine-specific (`apple` 0, `sogou` 600, `baidu` 500) and recorded in
   the journal's meta line as `cloud_wait_ms`.
-- **Buffer-full chunk commits** — Sogou and Baidu cap their composition
-  buffer at 64 bytes and drop further keystrokes. When a keystroke leaves the
-  view state unchanged after >=50 pending keys in the current chunk, the
-  driver settles candidates (capturing `first_page` if not yet seen), commits
-  the chunk with Space, re-posts the refused keystroke into a fresh
-  composition, and records the count in each record line as `chunk_commits`.
+- `--key-delay-ms N` — minimum per-keystroke spacing in ms (default `20`),
+  preventing trailing-key races against Space commits.
+- `--warmup-ms N` — post-select warm-up wait (default `15000` for Sogou,
+  `2000` for Apple, `5000` for Baidu) followed by a non-committing `nihao`
+  readiness check (`markedLength > 0` and candidate panel visible) before
+  record 0.
+- `--max-chunk-keys N` — splits long pinyin strings at validated Mandarin
+  syllable boundaries into balanced chunks of at most `N` ASCII keys before
+  typing (`54` for Sogou/Baidu whose buffer caps at 64 bytes, `90` for Apple
+  whose buffer caps near 101 bytes; `0` disables pre-chunking for raw-burst
+  stress testing). Each record logs `chunks`, `chunk_boundaries`,
+  `chunk_commits`, and `settle_mutations_ms`.
+- **Sogou downloaded neural models gate** — after installation Sogou
+  asynchronously downloads its on-device generative typing models (~460 MB,
+  e.g. `models/gen_*` and `models/lang_*`) and hot/cell dictionaries
+  (`sgim_gd_cell.bin`, `sgim_gd_ext.bin`, `sgim_hot_ext.bin`). `ime-drive`
+  scans for downloaded models, records them in `engine_state`, and refuses to
+  benchmark Sogou when downloaded models are `< 50 MB` unless
+  `--allow-unready-models` is explicitly passed.
 
 ## One twin per fresh engine state
 
@@ -112,10 +125,11 @@ engine learns:
   (SQLite). Fresh = file absent or zero user rows; delete it and log
   out/in (or restart SCIM) to reset.
 - **sogou** — `~/Library/Application Support/Sogou/InputMethod/SogouPY/`
-  (`sgim_gd_usr.bin` user dictionary, `sgim_gd_usr_a_bigram.bin` learned
-  bigrams) plus `SogouPY.users/` per-app cells. Fresh = files at their
-  install-time sizes; resetting means removing SogouPY's user files and
-  restarting the engine.
+  (`sgim_gd_usr.bin`, `sgim_gd_usr_a_bigram.bin`, `sgim_gd_usr_dca_bigram.bin`,
+  `sgim_gd_usrbg.bin`, `sgim_gd_s3_usrbg.bin`, `sgim_gd_s4_usrbg.bin`,
+  `sgim_gd_cm.bin`) plus `SogouPY.users/CellRecord.dat`. Wait for Sogou's
+  background neural models and cell dicts to finish downloading first, then
+  remove those user-learning files and restart Sogou before the run.
 - **baidu** — `~/Library/Application Support/BaiduInput/userdict/`
   (`usr3user.bin` learned words, `usr3cell.bin*` cells). Fresh = files at
   install-time sizes, `utrc.log` untouched.

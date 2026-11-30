@@ -5,27 +5,23 @@ import Foundation
 
 /// ime-drive --engine <apple|sogou|baidu> --eval-set <jsonl> --out <jsonl>
 ///
-/// Types each eval record's keystrokes into a text view this process owns,
-/// reads the selected input method's candidate window through the
-/// accessibility tree, and accepts the default candidate until the
-/// composition is consumed — what a user gets by pressing space.
-///
-///   --list            dump every installed input source as JSON and exit
-///   --limit N         stop after N records this run (smoke tests)
-///   --key-wait-cap-ms N
-///                     per-key settle budget; the wait ends as soon as the
-///                     view state changes (default 300)
-///   --record-timeout-ms N
-///                     per-record wall budget; exceeding it writes a
-///                     failure line instead of hanging (default 20000)
-///   --cloud-wait-ms N
-///                     minimum wait for cloud candidates to settle before
-///                     accepting (default: engine-specific — apple 0,
-///                     sogou 600, baidu 500)
-///   --slice S         dev|test|all — which keyed split to type (default all;
-///                     the split is the record hash, dev share 0.0905)
-///   --watch-bundle S  extra bundle-id substring whose processes are read for
-///                     the candidate window before any other app
+///   --list              dump every installed input source as JSON and exit
+///   --limit N           stop after N records this run (smoke tests)
+///   --key-wait-cap-ms N per-key settle budget (default 300)
+///   --key-delay-ms N    minimum inter-key pacing in ms (default 20)
+///   --record-timeout-ms N per-record wall budget (default 20000)
+///   --cloud-wait-ms N   minimum wait for cloud candidates (default: apple 0,
+///                       sogou 600, baidu 500)
+///   --warmup-ms N       initial post-select wait before readiness probe
+///                       (default: sogou 15000, apple/baidu 2000)
+///   --max-chunk-keys N  max ASCII keys per syllable-boundary chunk before
+///                       committing with Space (default: sogou/baidu 54,
+///                       apple 90; 0 disables pre-chunking for raw-burst stress)
+///   --allow-unready-models
+///                       allow running Sogou even if its asynchronously
+///                       downloaded on-device neural models (< 50 MB) are missing
+///   --slice S           dev|test|all (default all; dev share 0.0905)
+///   --watch-bundle S    extra bundle-id substring for candidate-window owners
 struct Args {
     var engine = ""
     var evalSet: URL?
@@ -33,10 +29,23 @@ struct Args {
     var limit: Int?
     var list = false
     var keyWaitCapMs = 300
+    var keyDelayMs = 20
     var recordTimeoutMs = 20_000
     var cloudWaitMs: Int?
+    var warmupMs: Int?
+    var maxChunkKeys: Int?
+    var allowUnreadyModels = false
     var slice = "all"
     var watchBundle: String?
+
+    private static func parseNonNegativeInt(_ raw: String?, flag: String) -> Int {
+        guard let raw, let value = Int(raw), value >= 0 else {
+            FileHandle.standardError.write(
+                "ime-drive: \(flag) requires a non-negative integer\n".data(using: .utf8)!)
+            exit(2)
+        }
+        return value
+    }
 
     static func parse() -> Args {
         var args = Args()
@@ -49,24 +58,27 @@ struct Args {
             case "--limit": args.limit = iterator.next().flatMap(Int.init)
             case "--list": args.list = true
             case "--key-wait-cap-ms":
-                args.keyWaitCapMs = iterator.next().flatMap(Int.init) ?? 300
+                args.keyWaitCapMs = parseNonNegativeInt(iterator.next(), flag: flag)
+            case "--key-delay-ms":
+                args.keyDelayMs = parseNonNegativeInt(iterator.next(), flag: flag)
             case "--record-timeout-ms":
-                args.recordTimeoutMs = iterator.next().flatMap(Int.init) ?? 20_000
+                args.recordTimeoutMs = parseNonNegativeInt(iterator.next(), flag: flag)
             case "--cloud-wait-ms":
-                guard let raw = iterator.next(), let value = Int(raw), value >= 0 else {
-                    FileHandle.standardError.write(
-                        "ime-drive: --cloud-wait-ms requires a non-negative integer\n"
-                            .data(using: .utf8)!)
-                    exit(2)
-                }
-                args.cloudWaitMs = value
+                args.cloudWaitMs = parseNonNegativeInt(iterator.next(), flag: flag)
+            case "--warmup-ms":
+                args.warmupMs = parseNonNegativeInt(iterator.next(), flag: flag)
+            case "--max-chunk-keys":
+                args.maxChunkKeys = parseNonNegativeInt(iterator.next(), flag: flag)
+            case "--allow-unready-models":
+                args.allowUnreadyModels = true
             case "--slice": args.slice = iterator.next() ?? "all"
             case "--watch-bundle": args.watchBundle = iterator.next()
             case "--help", "-h":
                 let usage =
                     "usage: ime-drive --engine <apple|sogou|baidu> --eval-set f.jsonl "
-                    + "--out o.jsonl [--limit N] [--key-wait-cap-ms N] "
-                    + "[--record-timeout-ms N] [--cloud-wait-ms N] "
+                    + "--out o.jsonl [--limit N] [--key-wait-cap-ms N] [--key-delay-ms N] "
+                    + "[--record-timeout-ms N] [--cloud-wait-ms N] [--warmup-ms N] "
+                    + "[--max-chunk-keys N] [--allow-unready-models] "
                     + "[--slice dev|test|all] [--list] [--watch-bundle S]\n"
                 FileHandle.standardError.write(usage.data(using: .utf8)!)
                 exit(0)
@@ -80,40 +92,30 @@ struct Args {
     }
 }
 
-/// Which input source and which processes belong to each engine.
 struct EngineSpec {
-    /// Substrings matched (lowercased) against the input source id; first
-    /// match wins. Order matters: "baidu" before falling back to nothing.
     let sourceIdHints: [String]
-    /// Substrings matched against the input source's bundle id and against
-    /// running applications' bundle ids to find candidate-window owners.
     let bundleHints: [String]
-    /// Whether the engine's candidate panel exposes its candidates through
-    /// the accessibility tree. When false (Baidu, whose panel is custom
-    /// drawn) readiness is keyed on the panel's window-server presence and
-    /// the accessibility read is skipped outright.
     let panelHasAxText: Bool
-    /// Minimum settle wait (ms) after the last keystroke so network-backed
-    /// cloud candidates (observed 200-600 ms over the network) can arrive and
-    /// update the panel before Space is pressed.
     let defaultCloudWaitMs: Int
+    let defaultWarmupMs: Int
+    let defaultMaxChunkKeys: Int
 }
 
 let engines: [String: EngineSpec] = [
     "apple": EngineSpec(
         sourceIdHints: ["com.apple.inputmethod.scim.itabc"],
         bundleHints: ["com.apple.inputmethod"], panelHasAxText: true,
-        defaultCloudWaitMs: 0
+        defaultCloudWaitMs: 0, defaultWarmupMs: 2_000, defaultMaxChunkKeys: 90
     ),
     "sogou": EngineSpec(
         sourceIdHints: ["com.sogou.inputmethod.sogou.pinyin", "sogou"],
         bundleHints: ["sogou"], panelHasAxText: true,
-        defaultCloudWaitMs: 600
+        defaultCloudWaitMs: 600, defaultWarmupMs: 15_000, defaultMaxChunkKeys: 54
     ),
     "baidu": EngineSpec(
         sourceIdHints: ["com.baidu.inputmethod.baiduim.pinyin", "baidu"],
         bundleHints: ["baidu"], panelHasAxText: false,
-        defaultCloudWaitMs: 500
+        defaultCloudWaitMs: 500, defaultWarmupMs: 5_000, defaultMaxChunkKeys: 54
     ),
 ]
 
@@ -143,18 +145,29 @@ guard ["dev", "test", "all"].contains(args.slice) else {
     err("--slice must be dev, test or all, got \(args.slice)")
 }
 
-// Reading another process's candidate window needs Accessibility trust; ask
-// (the OS shows its prompt once) and report what we got — a Sogou or Baidu
-// run without it reads nothing.
+// Fail fast when benchmarking Sogou before its asynchronously downloaded
+// on-device generative neural models (~460 MB) have arrived, unless explicitly
+// overridden with --allow-unready-models.
+if args.engine == "sogou" {
+    let modelBytes = EngineState.sogouDownloadedModelBytes()
+    let modelMB = Double(modelBytes) / (1024 * 1024)
+    FileHandle.standardError.write(
+        String(format: "ime-drive: sogou downloaded models = %.1f MB\n", modelMB)
+            .data(using: .utf8)!)
+    if modelBytes < EngineState.sogouMinModelBytes && !args.allowUnreadyModels {
+        err(
+            String(
+                format:
+                    "sogou downloaded neural models only %.1f MB (< 50 MB); wait for Sogou background model downloads (e.g. models/gen_*) to finish or pass --allow-unready-models",
+                modelMB))
+    }
+}
+
 let trusted = AXIsProcessTrustedWithOptions(
     ["AXTrustedCheckOptionPrompt" as CFString: true] as CFDictionary)
 FileHandle.standardError.write(
     "ime-drive: accessibility trusted=\(trusted)\n".data(using: .utf8)!)
 
-// App + owned text view, set up before touching TIS: selecting an input
-// source needs the process to have a live text-input context, which Cocoa
-// creates for the window being typed into. Keystrokes posted at the HID tap
-// are delivered to the focused window, so this window must stay key.
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let window = NSWindow(
@@ -174,12 +187,7 @@ window.makeKeyAndOrderFront(nil)
 app.activate(ignoringOtherApps: true)
 window.makeFirstResponder(textView)
 
-// Resolve the engine's input source and select it. The source must already be
-// installed; it is enabled here if needed, and re-fetched afterwards because
-// enabling can change the object the list hands back.
 var sources = allInputSources()
-// Hints are tried in order so a mode (".pinyin") wins over its parent
-// input method when both appear in the source list.
 var picked = spec.sourceIdHints
     .compactMap { hint in sources.first { $0.id.lowercased().contains(hint) } }
     .first
@@ -199,8 +207,6 @@ if !wanted.enabled {
 guard var source = picked else {
     err("input source \(wanted.id) vanished after enabling")
 }
-// Input modes (trailing ".pinyin" etc.) can't always be selected directly —
-// TIS wants the parent input method, whose default mode then applies.
 if let failure = select(source) {
     let parentID = source.id.components(separatedBy: ".").dropLast().joined(separator: ".")
     guard var parent = sources.first(where: { $0.id == parentID }) else {
@@ -225,8 +231,6 @@ if let failure = select(source) {
 FileHandle.standardError.write(
     "ime-drive: selected input source \(source.id) (\(source.name))\n".data(using: .utf8)!)
 
-// The client window's frame, translated to window-server coordinates
-// (top-left origin) for candidate-window presence checks.
 let clientBounds: CGRect = {
     let frame = window.frame
     let screenHeight = NSScreen.main?.frame.height ?? 0
@@ -235,9 +239,6 @@ let clientBounds: CGRect = {
         width: frame.width, height: frame.height)
 }()
 
-// The engine's processes, to read the candidate window from: the input
-// source's own bundle plus any --watch-bundle hint. They may take a moment to
-// start after the source is selected.
 let hints = spec.bundleHints + (args.watchBundle.map { [$0] } ?? [])
 var watchPids = Set<pid_t>()
 let watchDeadline = Date().addingTimeInterval(10)
@@ -255,17 +256,19 @@ FileHandle.standardError.write(
     "ime-drive: watching pids \(watchPids.sorted()) for the candidate window\n"
         .data(using: .utf8)!)
 
-// The driver runs off the main thread: the main thread must stay in the run
-// loop so the input method's commits reach the text view.
 let cloudWaitMs = args.cloudWaitMs ?? spec.defaultCloudWaitMs
+let warmupMs = args.warmupMs ?? spec.defaultWarmupMs
+let maxChunkKeys = args.maxChunkKeys ?? spec.defaultMaxChunkKeys
 nonisolated(unsafe) var driver: Driver!
 do {
     driver = try Driver(
         engine: args.engine, evalSet: evalSet, out: out, textView: textView,
         watchPids: watchPids, bundleHints: hints, sourceID: source.id,
         clientBounds: clientBounds, keyWaitCapMs: args.keyWaitCapMs,
-        recordTimeoutMs: args.recordTimeoutMs, cloudWaitMs: cloudWaitMs,
-        slice: args.slice, panelHasAxText: spec.panelHasAxText)
+        keyDelayMs: args.keyDelayMs, recordTimeoutMs: args.recordTimeoutMs,
+        cloudWaitMs: cloudWaitMs, warmupMs: warmupMs,
+        maxChunkKeys: maxChunkKeys, slice: args.slice,
+        panelHasAxText: spec.panelHasAxText)
 } catch {
     err("setup failed: \(error.localizedDescription)")
 }
