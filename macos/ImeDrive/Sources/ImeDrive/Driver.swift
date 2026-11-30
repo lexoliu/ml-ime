@@ -244,11 +244,16 @@ final class Driver {
             return false
         }
 
-        // Three short phrases where Sogou's local engine misses top-1 while its
-        // cloud candidate places the exact target into top-2.
+        // Three short phrases where Sogou's offline engine (including the
+        // downloaded 452 MB gen_f2_v50_g1 neural model) misses the entire
+        // first page while live cloud places the exact target into top-2.
+        // Verified across five independent macOS 26.6.2 runs (#371):
+        //   yuanquanshijieheping:       local "圆圈世界和平", cloud "愿全世界和平"
+        //   fangshoujianzhidishuibulou: local "放手兼职滴水不漏", cloud "防守简直滴水不漏"
+        //   jintianshigutongsedewo:     local "今天是古铜色得我/喔", cloud "今天是古铜色的我"
         let cloudProbes: [(String, String)] = [
-            ("woqimengle", "我起猛了"),
-            ("yiwansanqianwubaifa", "一万三千五百发"),
+            ("yuanquanshijieheping", "愿全世界和平"),
+            ("fangshoujianzhidishuibulou", "防守简直滴水不漏"),
             ("jintianshigutongsedewo", "今天是古铜色的我"),
         ]
         var bestPassed = 0

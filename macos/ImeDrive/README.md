@@ -99,7 +99,10 @@ unattended.
   typing (`54` for Sogou/Baidu whose buffer caps at 64 bytes, `90` for Apple
   whose buffer caps near 101 bytes; `0` disables pre-chunking for raw-burst
   stress testing). Each record logs `chunks`, `chunk_boundaries`,
-  `chunk_commits`, and `settle_mutations_ms`.
+  `chunk_commits`, and `settle_mutations_ms`. Do not lower `N` to `24` as a
+  workaround for Sogou's 9-character cloud cap: blind mid-sentence chunking
+  splits across word boundaries and drops `>= 10`-character accuracy sharply.
+  Report results by length bucket (`<= 9` vs `>= 10` Han characters) instead.
 - **Sogou full-stack readiness gates** — after installation Sogou
   asynchronously downloads its on-device generative typing models (~460 MB,
   e.g. `models/gen_*` and `models/lang_*`) and hot/cell dictionaries
@@ -108,7 +111,8 @@ unattended.
   `SogouImeKernelResources.bundle/SogouInput`), and queries cloud candidates
   over TLS. `ime-drive` verifies all three at startup without committing any
   text (downloaded models `>= 50 MB`, non-committing bigram probe, and >=2/3
-  non-committing cloud-candidate probe), records `readiness_probes` and
+  non-committing cloud-only probes that the offline 452 MB model misses on
+  the entire first page), records `readiness_probes` and
   `sogou_kernel_cache` in `meta`, and fails fast if any component is missing
   unless `--allow-unready-models` is explicitly passed. Never delete
   `*.serdata.bin.*` or make `SogouInput.app` read-only.
