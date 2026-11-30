@@ -100,13 +100,18 @@ unattended.
   whose buffer caps near 101 bytes; `0` disables pre-chunking for raw-burst
   stress testing). Each record logs `chunks`, `chunk_boundaries`,
   `chunk_commits`, and `settle_mutations_ms`.
-- **Sogou downloaded neural models gate** — after installation Sogou
+- **Sogou full-stack readiness gates** — after installation Sogou
   asynchronously downloads its on-device generative typing models (~460 MB,
   e.g. `models/gen_*` and `models/lang_*`) and hot/cell dictionaries
-  (`sgim_gd_cell.bin`, `sgim_gd_ext.bin`, `sgim_hot_ext.bin`). `ime-drive`
-  scans for downloaded models, records them in `engine_state`, and refuses to
-  benchmark Sogou when downloaded models are `< 50 MB` unless
-  `--allow-unready-models` is explicitly passed.
+  (`sgim_gd_cell.bin`, `sgim_gd_ext.bin`, `sgim_hot_ext.bin`), writes its
+  compiled bigram/system-dictionary cache (`*.serdata.bin.*` inside
+  `SogouImeKernelResources.bundle/SogouInput`), and queries cloud candidates
+  over TLS. `ime-drive` verifies all three at startup without committing any
+  text (downloaded models `>= 50 MB`, non-committing bigram probe, and >=2/3
+  non-committing cloud-candidate probe), records `readiness_probes` and
+  `sogou_kernel_cache` in `meta`, and fails fast if any component is missing
+  unless `--allow-unready-models` is explicitly passed. Never delete
+  `*.serdata.bin.*` or make `SogouInput.app` read-only.
 
 ## One twin per fresh engine state
 
