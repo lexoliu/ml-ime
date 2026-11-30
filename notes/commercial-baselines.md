@@ -1,4 +1,4 @@
-# Commercial baselines on the eval3 twins (2026-09-25, GUI engines 2026-09-27, fair Sogou re-run 2026-11-29)
+# Commercial baselines on the eval3 twins (2026-09-25, GUI engines 2026-09-27, fair Sogou 2026-11-29, calibration 2026-11-30)
 
 Issue #51. Every number the project reports is relative to its own trigram
 (`notes/route-a-v2.md`, `notes/char-lm-v1.md`) or to the GPT-6 ceiling
@@ -45,16 +45,17 @@ behind them.
 ## Apple Pinyin, Sogou, Baidu (issue #59 — INVALIDATED, see #371)
 
 > [!CAUTION]
-> **Measurement invalidated (#371).** Do not treat the Apple Pinyin, Sogou, or Baidu GUI numbers
-> below as valid commercial baselines. Forensic audit of the journals and `macos/ImeDrive`
-> confirmed five unresolved harness and configuration defects that systematically understate
-> Sogou relative to Apple Pinyin: (1) unreliable 600 ms cloud-wait misses on cross-Pacific runs,
-> (2) mid-syllable splitting on `> 64`-key chunk commits (breaking 151/162 long full-pinyin
-> records), (3) residual trailing-key vs Space races (`space_presses == 2`), (4) unaudited Sogou
-> macOS preferences (`UserPreferences.plist`, cloud/AI/super-abbreviation toggles, locale) and an
-> unexplained `-18.7 pp` cliff between 9 and 10 characters, and (5) a non-comparable September
-> `apple-eval3` journal (`5,306` records, no `learned_files` check). The tables below are retained
-> only as the audit record while #371 calibrates the harness on controlled probes before re-running.
+> **Aggregate GUI rankings invalidated (#371).** Do not read the single-number aggregate tables
+> below as a valid ranking of Apple Pinyin over Sogou. Calibration under #371 established two
+> root causes: (1) Sogou macOS 6.25.3 hard-disables cloud reranking at **10+ Han characters**
+> (cloud slot-#2 gain drops from `+9.55 pp` at 9 chars to `+0.00 pp` at 10 chars, a `-18.72 pp`
+> single-character cliff), and `41.4%` (`2,082 / 5,027`) of `eval3` consists of unbroken 10–25
+> character pinyin bursts without clause commits; and (2) the earlier `macos/ImeDrive` runs lacked
+> syllable-boundary chunking, keystroke pacing, and three-component Sogou readiness checks, while
+> the September `apple-eval3` journal (`5,306` records on macOS 26.5.2) had no `learned_files`
+> verification. See the `#371` calibration section below for the length-bucket protocol and
+> verified macOS 26.6.2 controlled comparison; a full 5,000-record calibrated re-sweep is
+> scheduled once Phase 3 S6 completes.
 
 These engines expose no API. `macos/ImeDrive` (Swift) types each record's
 keystrokes through `CGEvent` into a text view of its own process with the
@@ -204,6 +205,88 @@ Journals and reports for the fair Sogou re-run live under `data/gui/sogou-v2/` (
 `9005eb7590b70e212a2a431bc085e197c605794a64a904c37dede6701dffd79f` full,
 `a4f66d084c7c83c65f7ee6a296fba214baf598334acbafede3079eaf81316886` abbreviated,
 `6470cc652496edaa589b4dcf9dc0808907f6ec31e831be5d893e433b85b5bba0` mixed).
+
+## Harness calibration, 9-character cliff, and length-bucket protocol (2026-11-30, issue #371)
+
+Controlled diagnostics on fresh Apple silicon macOS 26.6.2 VMs (official Sogou 6.25.3 build
+`12008`, Developer ID `DFD88F82SU`) resolved why the prior aggregate tables ranked Apple Pinyin
+above Sogou and established the protocol required for all future GUI commercial baselines.
+
+### 1. Sogou's 9-character cloud cliff explains the aggregate ranking inversion
+
+Expanding the 5,027 common full-pinyin test records (`sogou-v2` vs `apple-eval3`) by exact target
+character length exposes a vertical cutoff between 9 and 10 Han characters:
+
+| Han chars | records | Apple top-1 | Sogou v2 top-1 | Sogou v2 top-2 | cloud slot-#2 gain | Sogou top-2 − Apple |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 493 | 61.46% | 60.45% | **63.49%** | +3.04 pp | **+2.03 pp** |
+| 5 | 505 | 69.11% | 67.33% | **73.47%** | +6.14 pp | **+4.36 pp** |
+| 6 | 521 | 69.10% | **70.06%** | **75.82%** | +5.76 pp | **+6.72 pp** |
+| 7 | 511 | 66.54% | 65.95% | **73.97%** | +8.02 pp | **+7.44 pp** |
+| 8 | 496 | 65.73% | **66.33%** | **73.39%** | +7.06 pp | **+7.66 pp** |
+| **9** | 419 | 63.96% | 61.34% | **70.88%** | **+9.55 pp** | **+6.92 pp** |
+| **10** | 324 | **61.11%** | 52.16% | 52.16% | **+0.00 pp** | **−8.95 pp** |
+| 11 | 328 | **56.10%** | 41.16% | 41.46% | +0.30 pp | **−14.63 pp** |
+| 12 | 273 | **56.04%** | 42.86% | 43.22% | +0.37 pp | **−12.82 pp** |
+| 13 | 236 | **53.39%** | 38.56% | 38.98% | +0.42 pp | **−14.41 pp** |
+| 14 | 180 | **57.78%** | 38.89% | 38.89% | +0.00 pp | **−18.89 pp** |
+| 15 | 126 | **43.65%** | 31.75% | 31.75% | +0.00 pp | **−11.90 pp** |
+| 16 | 110 | **52.73%** | 33.64% | 34.55% | +0.91 pp | **−18.18 pp** |
+| **`<= 9` (58.6%)** | **2,945** | 66.08% | 65.40% | **71.92%** | **+6.52 pp** | **+5.84 pp** |
+| **`>= 10` (41.4%)** | **2,082** | **51.63%** | 36.50% | 36.79% | +0.29 pp | **−14.84 pp** |
+
+- Across every short-to-normal clause length (`4..9` characters, `58.6%` of `eval3`), Sogou leads
+  Apple Pinyin (`+2.03` to `+7.66 pp` on top-2, `+5.84 pp` overall on `han_le_9`).
+- At exactly 10 characters, Sogou's cloud slot-#2 gain collapses from `+9.55 pp` to `+0.00 pp` in
+  one character (`70.88% → 52.16%`, `-18.72 pp`), and above 64 keys its preedit buffer caps out
+  (`6.79%` vs Apple `31.48%`). The same cliff appears on abbreviated (`han_le_9` fp5 `15.84%` vs
+  `han_ge_10` `1.43%`) and mixed (`han_le_9` fp5 `25.99%` vs `han_ge_10` `3.84%`).
+- Because `eval3` feeds `41.4%` of records as unbroken 10–25 character bursts without clause
+  commits, a single unweighted aggregate mixes normal clause typing with Sogou's post-9-character
+  offline fallback.
+
+### 2. Unbiased 200-full / 100-abbreviated macOS 26.6.2 calibration matrix
+
+To isolate each Sogou subsystem and compare against a fresh macOS 26.6.2 Apple Pinyin run (with
+`DynamicPhraseLexicon_zh_Hans.db` verified absent), we evaluated an unbiased 200-record full-pinyin
+subset (`115` `han_le_9`, `85` `han_ge_10`, `6` `keys_gt_64`) and 100 disjoint abbreviated records:
+
+| run (macOS 26.6.2) | bigram (`*.serdata`) | local 452 MB neural | live cloud | full all (200) t1 / t2 | `han <= 9` (115) t1 / t2 | `han >= 10` (85) t1 | abbr (100) t1 / t2 / fp5 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Apple Pinyin (fresh) | — | — | — | 54.50 / 57.50% | 61.74 / 66.96% | **44.71%** | 8.00 / 9.00 / 9.00% |
+| Sogou `v2` (2026-11-29) | intact | absent | **live** | **56.00 / 61.00%** | **66.96 / 75.65%** | 41.18% | **10.00 / 15.00 / 16.00%** |
+| Sogou `r2` (broken serdata) | deleted | loaded | **live** | 46.00 / 54.00% | 59.13 / 73.04% | 28.24% | 8.00 / 12.00 / 16.00% |
+| Sogou `r3` (cloud offline) | intact | loaded | offline (0/200) | 48.00 / 48.50% | 53.04 / 53.91% | 41.18% | 9.00 / 11.00 / 11.00% |
+| Sogou `r4` (`54k`, cloud offline) | intact | loaded | offline (0/200) | 48.00 / 48.50% | 53.04 / 53.91% | 41.18% | 9.00 / 11.00 / 11.00% |
+| Sogou `r4` (blind `24k` chunks) | intact | loaded | offline (0/200) | 39.50 / 40.00% | 50.43 / 51.30% | 24.71% | — |
+
+Key lessons encoded into `macos/ImeDrive` (PRs #373, #374, and this follow-up):
+
+1. **Healthy Sogou beats fresh macOS 26.6.2 Apple Pinyin on both twins**: on the exact same 200
+   full / 100 abbreviated records, `sogou-v2` leads fresh Apple overall (`56.00 / 61.00%` vs
+   `54.50 / 57.50%`), leads `han_le_9` by `+5.22 / +8.69 pp` (`66.96 / 75.65%` vs
+   `61.74 / 66.96%`), and leads abbreviated by `+2.00 / +6.00 / +7.00 pp` (`10 / 15 / 16%` vs
+   `8 / 9 / 9%`).
+2. **All three Sogou subsystems are mandatory; losing any one invalidates the run**:
+   - Deleting `*.serdata.bin.*` or making `SogouInput.app` read-only (`r2`) destroys local bigram
+     decoding (`han_ge_10` drops `-12.94 pp`, `41.18% → 28.24%`).
+   - Running with silent cloud failure (`r3` and `r4`, which produced `200/200` bit-for-bit
+     identical `first_page` lists across two VMs 9 hours apart) drops `han_le_9` by
+     `-13.92 pp` top-1 and `-21.74 pp` top-2 (`66.96 / 75.65% → 53.04 / 53.91%`).
+   - The initial cloud probe (`woqimengle`, `yiwansanqianwubaifa`, `jintianshigutongsedewo`)
+     suffered a false positive once Sogou's downloaded 452.5 MB on-device neural model
+     (`gen_f2_v50_g1`) finished loading, because the first two phrases were solved offline at
+     slot #1 while the cloud-only third phrase missed. `Driver.verifySogouHealth()` now gates on
+     three verified cloud-only phrases (`yuanquanshijieheping`, `fangshoujianzhidishuibulou`,
+     `jintianshigutongsedewo`) that the offline 452 MB engine misses on the entire first page.
+3. **Blind short chunking is not a valid workaround**: cutting long sentences at `--max-chunk-keys 24`
+   splits across Chinese word boundaries and drops `han_ge_10` from `41.18%` to `24.71%`.
+   `--max-chunk-keys 54` (syllable-boundary splitting only to stay inside the 64-byte buffer cap)
+   remains the default, and **all future GUI commercial baseline tables must report `han_le_9`,
+   `han_ge_10`, and overall separately with both `top-1` and `top-2` / `first-page-5`**.
+4. **Next step (#371)**: the full 5,000-record calibrated re-sweep on macOS 26.6.2 (fresh Apple
+   Pinyin + three-component-verified Sogou on all three twins) is scheduled to run once Phase 3
+   S6 completes, so all commercial and product numbers land together on the updated protocol.
 
 ## Reproduce
 
