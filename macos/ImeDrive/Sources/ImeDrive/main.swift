@@ -267,8 +267,8 @@ do {
         clientBounds: clientBounds, keyWaitCapMs: args.keyWaitCapMs,
         keyDelayMs: args.keyDelayMs, recordTimeoutMs: args.recordTimeoutMs,
         cloudWaitMs: cloudWaitMs, warmupMs: warmupMs,
-        maxChunkKeys: maxChunkKeys, slice: args.slice,
-        panelHasAxText: spec.panelHasAxText)
+        maxChunkKeys: maxChunkKeys, allowUnreadyModels: args.allowUnreadyModels,
+        slice: args.slice, panelHasAxText: spec.panelHasAxText)
 } catch {
     err("setup failed: \(error.localizedDescription)")
 }

@@ -37,7 +37,9 @@ final class Driver {
     private let cloudWaitMs: Int
     private let warmupMs: Int
     private let maxChunkKeys: Int
+    private let allowUnreadyModels: Bool
     private let panelHasAxText: Bool
+    private var readinessReport: [String: Any] = [:]
 
     private let out: FileHandle
     private let done: Set<Int>
@@ -49,7 +51,8 @@ final class Driver {
         watchPids: Set<pid_t>, bundleHints: [String], sourceID: String,
         clientBounds: CGRect, keyWaitCapMs: Int, keyDelayMs: Int,
         recordTimeoutMs: Int, cloudWaitMs: Int, warmupMs: Int,
-        maxChunkKeys: Int, slice: String, panelHasAxText: Bool
+        maxChunkKeys: Int, allowUnreadyModels: Bool, slice: String,
+        panelHasAxText: Bool
     ) throws {
         self.engine = engine
         self.textView = textView
@@ -63,6 +66,7 @@ final class Driver {
         self.cloudWaitMs = cloudWaitMs
         self.warmupMs = warmupMs
         self.maxChunkKeys = maxChunkKeys
+        self.allowUnreadyModels = allowUnreadyModels
         self.slice = slice
         self.panelHasAxText = panelHasAxText
 
@@ -174,6 +178,9 @@ final class Driver {
                 FileHandle.standardError.write(
                     "ime-drive: warmup verified on attempt \(attempt) (marked=\(state.markedLength))\n"
                         .data(using: .utf8)!)
+                if engine == "sogou" {
+                    return verifySogouHealth()
+                }
                 return true
             }
             FileHandle.standardError.write(
@@ -184,9 +191,117 @@ final class Driver {
         return false
     }
 
+    /// Type `pinyin` without committing (always cancelling with Escape) and
+    /// return the settled candidate page plus mutation timestamps.
+    private func probeCandidates(_ pinyin: String, waitMs: Int) -> ([String], [Int]) {
+        clearView()
+        let deadline = Date().addingTimeInterval(8.0)
+        for char in pinyin {
+            guard let code = Self.keycodes[char] else { continue }
+            let before = viewState()
+            post(code)
+            waitStateChange(since: before, timeoutMs: keyWaitCapMs, deadline: deadline)
+            if keyDelayMs > 0 { usleep(useconds_t(keyDelayMs * 1000)) }
+        }
+        refreshWatchPids()
+        var mutations: [Int] = []
+        let page =
+            waitForCandidates(
+                timeoutMs: max(1800, waitMs + 900), minWaitMs: waitMs,
+                mutationsMs: &mutations) ?? []
+        let beforeEsc = viewState()
+        post(CGKeyCode(0x35))
+        waitStateChange(since: beforeEsc, timeoutMs: 300, deadline: Date().addingTimeInterval(1.0))
+        clearView()
+        return (page, mutations)
+    }
+
+    /// Non-committing Sogou health gate verifying both:
+    /// 1. Local bigram LM is intact (catches broken/unwritable `*.serdata.bin.*`).
+    /// 2. Live cloud candidate service is responding (catches silent cloud
+    ///    disconnects where `top-2` drops by ~14-20 pp on `<= 9`-char sentences).
+    private func verifySogouHealth() -> Bool {
+        let bigramInput = "haiyouyidingyaoyiqingdanweizhu"
+        let bigramExpected = "还有一定要以清淡为主"
+        let (bgPage, bgMut) = probeCandidates(bigramInput, waitMs: cloudWaitMs)
+        let bgTop1 = bgPage.first ?? ""
+        let bgOk = bgTop1 == bigramExpected
+        readinessReport["bigram_probe"] = [
+            "input": bigramInput,
+            "expected": bigramExpected,
+            "got": bgTop1,
+            "first_page": Array(bgPage.prefix(5)),
+            "mutations_ms": bgMut,
+            "passed": bgOk,
+        ]
+        FileHandle.standardError.write(
+            "ime-drive: sogou bigram probe passed=\(bgOk) got=\(bgTop1) (want \(bigramExpected))\n"
+                .data(using: .utf8)!)
+        if !bgOk && !allowUnreadyModels {
+            FileHandle.standardError.write(
+                "ime-drive: FATAL: sogou bigram LM appears broken (check *.serdata.bin.* and SogouInput.app permissions, or pass --allow-unready-models)\n"
+                    .data(using: .utf8)!)
+            return false
+        }
+
+        // Three short phrases where Sogou's local engine misses top-1 while its
+        // cloud candidate places the exact target into top-2.
+        let cloudProbes: [(String, String)] = [
+            ("woqimengle", "我起猛了"),
+            ("yiwansanqianwubaifa", "一万三千五百发"),
+            ("jintianshigutongsedewo", "今天是古铜色的我"),
+        ]
+        var bestPassed = 0
+        var bestDetails: [[String: Any]] = []
+        for round in 1...2 {
+            var passed = 0
+            var details: [[String: Any]] = []
+            for (py, expected) in cloudProbes {
+                let (page, mut) = probeCandidates(py, waitMs: max(cloudWaitMs, 600))
+                let hit = page.prefix(2).contains(expected)
+                if hit { passed += 1 }
+                details.append([
+                    "input": py,
+                    "expected": expected,
+                    "first_page": Array(page.prefix(5)),
+                    "mutations_ms": mut,
+                    "hit_top2": hit,
+                ])
+            }
+            if passed >= bestPassed {
+                bestPassed = passed
+                bestDetails = details
+            }
+            if passed >= 2 { break }
+            if round == 1 {
+                FileHandle.standardError.write(
+                    "ime-drive: sogou cloud probe round 1 only \(passed)/\(cloudProbes.count); retrying in 3s...\n"
+                        .data(using: .utf8)!)
+                usleep(3_000_000)
+            }
+        }
+        let cloudOk = bestPassed >= 2
+        readinessReport["cloud_probe"] = [
+            "passed": bestPassed,
+            "total": cloudProbes.count,
+            "ok": cloudOk,
+            "details": bestDetails,
+        ]
+        FileHandle.standardError.write(
+            "ime-drive: sogou cloud probe \(bestPassed)/\(cloudProbes.count) ok=\(cloudOk)\n"
+                .data(using: .utf8)!)
+        if !cloudOk && !allowUnreadyModels {
+            FileHandle.standardError.write(
+                "ime-drive: FATAL: sogou cloud candidates appear offline (\(bestPassed)/\(cloudProbes.count) top-2 hits; pass --allow-unready-models to override)\n"
+                    .data(using: .utf8)!)
+            return false
+        }
+        return true
+    }
+
     /// JSON-serializable meta line, written once at the top of a fresh file.
     func writeMeta() {
-        let meta: [String: Any] = [
+        var meta: [String: Any] = [
             "type": "meta",
             "engine": engine,
             "slice": slice,
@@ -200,6 +315,9 @@ final class Driver {
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
             "engine_state": EngineState.snapshot(engine: engine),
         ]
+        if !readinessReport.isEmpty {
+            meta["readiness_probes"] = readinessReport
+        }
         if out.offsetInFile == 0 {
             write(meta)
         }

@@ -119,6 +119,33 @@ enum EngineState {
         sogouDownloadedModels().values.reduce(0, +)
     }
 
+    /// Inspect Sogou's kernel resource directory for writability and compiled
+    /// `*.serdata.bin.*` bigram/system-dictionary cache files. Making this
+    /// directory read-only or deleting its serdata files silently disables
+    /// Sogou's local bigram LM.
+    static func sogouKernelCacheStatus() -> [String: Any] {
+        let fm = FileManager.default
+        let dir = "/Library/Input Methods/SogouInput.app/Contents/Resources/SogouImeKernelResources.bundle/SogouInput"
+        let exists = fm.fileExists(atPath: dir)
+        let writable = fm.isWritableFile(atPath: dir)
+        var serdata: [String: Int] = [:]
+        if let items = try? fm.contentsOfDirectory(atPath: dir) {
+            for item in items where item.contains("serdata.bin") {
+                let full = (dir as NSString).appendingPathComponent(item)
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                    let size = attrs[.size] as? Int
+                {
+                    serdata[item] = size
+                }
+            }
+        }
+        return [
+            "dir_exists": exists,
+            "dir_writable": writable,
+            "serdata_files": serdata,
+        ]
+    }
+
     private static func statFiles(_ relatives: [String]) -> [String: Any] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library")
@@ -166,6 +193,7 @@ enum EngineState {
             out["downloaded_models"] = models
             out["downloaded_model_bytes"] = totalBytes
             out["models_ready"] = totalBytes >= sogouMinModelBytes
+            out["sogou_kernel_cache"] = sogouKernelCacheStatus()
 
             let prefsURL = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(
