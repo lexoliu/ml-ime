@@ -42,7 +42,19 @@ twenty. It is the floor of the comparison, not the target; the target is
 what Sogou, Baidu and Apple's engine do with a corpus model and a cloud
 behind them.
 
-## Apple Pinyin, Sogou, Baidu (issue #59)
+## Apple Pinyin, Sogou, Baidu (issue #59 — INVALIDATED, see #371)
+
+> [!CAUTION]
+> **Measurement invalidated (#371).** Do not treat the Apple Pinyin, Sogou, or Baidu GUI numbers
+> below as valid commercial baselines. Forensic audit of the journals and `macos/ImeDrive`
+> confirmed five unresolved harness and configuration defects that systematically understate
+> Sogou relative to Apple Pinyin: (1) unreliable 600 ms cloud-wait misses on cross-Pacific runs,
+> (2) mid-syllable splitting on `> 64`-key chunk commits (breaking 151/162 long full-pinyin
+> records), (3) residual trailing-key vs Space races (`space_presses == 2`), (4) unaudited Sogou
+> macOS preferences (`UserPreferences.plist`, cloud/AI/super-abbreviation toggles, locale) and an
+> unexplained `-18.7 pp` cliff between 9 and 10 characters, and (5) a non-comparable September
+> `apple-eval3` journal (`5,306` records, no `learned_files` check). The tables below are retained
+> only as the audit record while #371 calibrates the harness on controlled probes before re-running.
 
 These engines expose no API. `macos/ImeDrive` (Swift) types each record's
 keystrokes through `CGEvent` into a text view of its own process with the
@@ -108,7 +120,7 @@ leads on all three typing styles, by 18 points on full pinyin and by 17 to
 measured without context and without a personal dictionary, which is the
 comparison the product's first-day user faces.
 
-## Fair Sogou re-measurement and length-bucket audit (2026-11-29, issue #362)
+## Fair Sogou re-measurement and length-bucket audit (2026-11-29, issue #362 — INVALIDATED, see #371)
 
 Auditing the September journals and `macos/ImeDrive` surfaced five harness biases that
 specifically depressed Sogou (and Baidu):
