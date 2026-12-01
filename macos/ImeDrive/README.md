@@ -136,9 +136,12 @@ engine learns:
 - **sogou** — `~/Library/Application Support/Sogou/InputMethod/SogouPY/`
   (`sgim_gd_usr.bin`, `sgim_gd_usr_a_bigram.bin`, `sgim_gd_usr_dca_bigram.bin`,
   `sgim_gd_usrbg.bin`, `sgim_gd_s3_usrbg.bin`, `sgim_gd_s4_usrbg.bin`,
-  `sgim_gd_cm.bin`) plus `SogouPY.users/CellRecord.dat`. Wait for Sogou's
-  background neural models and cell dicts to finish downloading first, then
-  remove those user-learning files and restart Sogou before the run.
+  `sgim_gd_cm.bin`) plus `SogouPY.users/CellRecord.dat`. On a fresh VM with no
+  committed user text, wait for Sogou's background neural models and cell dicts
+  to finish downloading and run `ime-drive` directly without killing Sogou or
+  deleting `sgim_gd_usr*` (killing Sogou right after model download was
+  observed to silence cloud candidates while leaving local models loaded). Only
+  remove those user-learning files when reusing an already-dirty machine.
 - **baidu** — `~/Library/Application Support/BaiduInput/userdict/`
   (`usr3user.bin` learned words, `usr3cell.bin*` cells). Fresh = files at
   install-time sizes, `utrc.log` untouched.
