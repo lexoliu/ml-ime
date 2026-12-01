@@ -1,4 +1,4 @@
-# Commercial baselines on the eval3 twins (2026-09-25, GUI engines 2026-09-27, fair Sogou 2026-11-29, calibration 2026-11-30)
+# Commercial baselines on the eval3 twins (2026-09-25, GUI engines 2026-09-27, fair Sogou 2026-11-29, calibration 2026-11-30, calibrated macOS 26.6.2 sweep 2026-12-01)
 
 Issue #51. Every number the project reports is relative to its own trigram
 (`notes/route-a-v2.md`, `notes/char-lm-v1.md`) or to the GPT-6 ceiling
@@ -53,9 +53,9 @@ behind them.
 > character pinyin bursts without clause commits; and (2) the earlier `macos/ImeDrive` runs lacked
 > syllable-boundary chunking, keystroke pacing, and three-component Sogou readiness checks, while
 > the September `apple-eval3` journal (`5,306` records on macOS 26.5.2) had no `learned_files`
-> verification. See the `#371` calibration section below for the length-bucket protocol and
-> verified macOS 26.6.2 controlled comparison; a full 5,000-record calibrated re-sweep is
-> scheduled once Phase 3 S6 completes.
+> verification. See the `#371` calibration and full 5,000-record calibrated macOS 26.6.2 sweep
+> sections below for the length-bucket protocol and verified Apple Pinyin vs three-component Sogou
+> 6.25.3 results.
 
 These engines expose no API. `macos/ImeDrive` (Swift) types each record's
 keystrokes through `CGEvent` into a text view of its own process with the
@@ -284,9 +284,110 @@ Key lessons encoded into `macos/ImeDrive` (PRs #373, #374, and this follow-up):
    `--max-chunk-keys 54` (syllable-boundary splitting only to stay inside the 64-byte buffer cap)
    remains the default, and **all future GUI commercial baseline tables must report `han_le_9`,
    `han_ge_10`, and overall separately with both `top-1` and `top-2` / `first-page-5`**.
-4. **Next step (#371)**: the full 5,000-record calibrated re-sweep on macOS 26.6.2 (fresh Apple
-   Pinyin + three-component-verified Sogou on all three twins) is scheduled to run once Phase 3
-   S6 completes, so all commercial and product numbers land together on the updated protocol.
+4. **Full calibrated sweep (#371)**: completed below on six fresh Apple silicon macOS 26.6.2 VMs
+   with both engines verified under the finalized `macos/ImeDrive` gates (PR #375) alongside the
+   shipping Phase 3 student (`p3-s6-anchor33`, `notes/phase3-on-policy-distillation.md`).
+
+## Calibrated full 5,000-record macOS 26.6.2 sweep (2026-12-01, issue #371)
+
+All six test twins (`5,027` full, `5,050` abbreviated, `5,041` mixed; `30,236` records total) ran
+on six fresh Apple silicon macOS `26.6.2` (`Build 25G83`) VMs — one twin per fresh VM, `0` failed
+records across every run — using `macos/ImeDrive` at `e1b24b9` (PR #375):
+
+- **Apple Pinyin (`com.apple.inputmethod.SCIM.ITABC`)**: `--slice test --max-chunk-keys 90
+  --key-delay-ms 20 --warmup-ms 2000 --cloud-wait-ms 0`. `DynamicPhraseLexicon_zh_Hans.db` was
+  absent on full and mixed and at virgin empty-schema size (`12,288` bytes, created at run start)
+  on abbreviated.
+- **Sogou `6.25.3.12008` (`DFD88F82SU`, `com.sogou.inputmethod.sogou.pinyin`)**: `--slice test
+  --max-chunk-keys 54 --key-delay-ms 20 --warmup-ms 15000 --cloud-wait-ms 600` without
+  `--allow-unready-models`. Keeping the fresh post-install processes intact after the asynchronous
+  model download completed allowed all three startup gates to pass simultaneously on every twin:
+  `452.5 MB` downloaded on-device neural models (`gen_f2_v50_g1` + `lang_f2_v50`), intact
+  `*.serdata.bin.*` bigram probe (`还有一定要以清淡为主`), and `3/3` cloud-only probes hitting
+  slot #1 (`愿全世界和平`, `防守简直滴水不漏`, `今天是古铜色的我`).
+
+### 1. Length-bucket comparison (`top-1 / top-2 / first-page-5`, test slices)
+
+| twin | bucket (`records`) | Apple 26.6.2 t1 / t2 / fp5 (mismatch) | Sogou 6.25.3 (3-comp) t1 / t2 / fp5 (mismatch) | `p3-s6-anchor33` + arcs on / off |
+|---|---|---:|---:|---:|
+| full | **all (`5,027`)** | 59.96 / 62.66 / 63.26% (`19`) | 53.61 / 57.77 / 57.79% (`55`) | **77.94 / 71.04%** |
+| full | **`han_le_9` (`2,945`)** | 65.87 / 70.32 / 71.34% (`10`) | 65.60 / **72.46 / 72.50%** (`30`) | — |
+| full | **`han_ge_10` (`2,082`)** | **51.59 / 51.83 / 51.83%** (`9`) | 36.65 / 36.98 / 36.98% (`25`) | — |
+| full | `keys_gt_64` (`162`) | **32.10 / 32.10 / 32.10%** (`2`) | 12.96 / 12.96 / 12.96% (`2`) | — |
+| abbreviated | **all (`5,050`)** | 11.64 / 13.05 / 13.23% (`959`) | 6.89 / 9.35 / 9.98% (`805`) | **32.71 / 19.13%** |
+| abbreviated | `han_le_9` (`2,949`) | **15.80 / 18.18 / 18.48%** (`465`) | 10.78 / 14.99 / 16.07% (`467`) | — |
+| abbreviated | `han_ge_10` (`2,101`) | **5.81 / 5.85 / 5.85%** (`494`) | 1.43 / 1.43 / 1.43% (`338`) | — |
+| mixed | **all (`5,041`)** | 18.81 / 20.39 / 20.47% (`742`) | 12.08 / 15.18 / 16.80% (`596`) | **41.98 / 30.27%** |
+| mixed | `han_le_9` (`2,932`) | **23.70 / 26.36 / 26.50%** (`380`) | 18.14 / 23.33 / 26.13% (`292`) | — |
+| mixed | `han_ge_10` (`2,109`) | **12.00 / 12.09 / 12.09%** (`362`) | 3.65 / 3.84 / 3.84% (`304`) | — |
+
+Character accuracy and speed on the overall test slices (`apple` / `sogou` / `p3-s6-anchor33` on,
+off):
+
+- **full**: `90.70%` (`1.45 s/rec`) / `86.67%` (`1.96 s/rec`) / **`95.78%`**, `93.99%`
+- **abbreviated**: `51.46%` (`1.05 s/rec`) / `37.28%` (`1.50 s/rec`) / **`70.99%`**, `56.67%`
+- **mixed**: `61.48%` (`1.16 s/rec`) / `50.50%` (`1.63 s/rec`) / **`77.53%`**, `70.16%`
+
+### 2. Full-pinyin accuracy by exact character length (`5,027` common test records, macOS 26.6.2)
+
+| Han chars | records | Apple t1 | Apple t2 | Apple fp5 | Sogou t1 | Sogou t2 | cloud slot-#2 gain | Sogou t2 − Apple t1 | Sogou t2 − Apple t2 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 493 | 61.05% | **67.55%** | 69.17% | 60.24% | 63.69% | +3.45 pp | +2.64 pp | −3.85 pp |
+| 5 | 505 | 68.51% | 73.07% | 74.46% | 67.52% | **73.66%** | +6.14 pp | +5.15 pp | **+0.59 pp** |
+| 6 | 521 | 69.48% | **75.82%** | 77.16% | 69.48% | 75.62% | +6.14 pp | +6.14 pp | −0.19 pp |
+| 7 | 511 | 66.14% | 72.60% | 73.78% | 65.95% | **74.17%** | +8.22 pp | +8.02 pp | **+1.57 pp** |
+| 8 | 496 | 65.52% | 66.73% | 66.94% | **66.13%** | **73.79%** | +7.66 pp | +8.27 pp | **+7.06 pp** |
+| **9** | 419 | 63.96% | 64.92% | 65.16% | 63.72% | **73.75%** | **+10.03 pp** | **+9.79 pp** | **+8.83 pp** |
+| **10** | 324 | **61.42%** | **62.04%** | 62.04% | 52.16% | 52.16% | **+0.00 pp** | −9.26 pp | −9.88 pp |
+| 11 | 328 | **56.10%** | **56.10%** | 56.10% | 40.55% | 41.46% | +0.91 pp | −14.63 pp | −14.63 pp |
+| 12 | 273 | **56.04%** | **56.78%** | 56.78% | 42.86% | 43.22% | +0.36 pp | −12.82 pp | −13.55 pp |
+| 13 | 236 | **54.24%** | **54.24%** | 54.24% | 38.56% | 38.98% | +0.42 pp | −15.25 pp | −15.25 pp |
+| 14 | 180 | **57.78%** | **57.78%** | 57.78% | 38.89% | 38.89% | +0.00 pp | −18.89 pp | −18.89 pp |
+| 15 | 126 | **42.86%** | **42.86%** | 42.86% | 31.75% | 31.75% | +0.00 pp | −11.11 pp | −11.11 pp |
+| 16 | 110 | **50.00%** | **50.91%** | 50.91% | 33.64% | 34.55% | +0.91 pp | −15.45 pp | −16.36 pp |
+| **`<= 9` (58.6%)** | **2,945** | 65.87% | 70.32% | 71.34% | 65.60% | **72.46%** | **+6.86 pp** | **+6.59 pp** | **+2.14 pp** |
+| **`>= 10` (41.4%)** | **2,082** | **51.59%** | **51.83%** | 51.83% | 36.65% | 36.98% | +0.33 pp | −14.60 pp | −14.84 pp |
+| **all (`100%`)** | **5,027** | **59.96%** | **62.66%** | 63.26% | 53.61% | 57.77% | +4.16 pp | −2.19 pp | −4.89 pp |
+
+What the calibrated sweep settles:
+
+1. **Three-component Sogou 6.25.3 beats Apple Pinyin on normal full-pinyin clauses (`<= 9` Han
+   chars)**: with its `452.5 MB` downloaded neural model, intact `*.serdata.bin.*` bigram cache,
+   and `3/3` verified live cloud active simultaneously, Sogou reaches `72.46%` top-2 (`+6.86 pp`
+   cloud slot-#2 gain, peaking at `+10.03 pp` at 9 chars), beating fresh macOS 26.6.2 Apple Pinyin
+   by `+6.59 pp` over Apple top-1 (`65.87%`), `+2.14 pp` over Apple top-2 (`70.32%`), and
+   `+1.12 pp` over Apple's entire first-page-5 (`71.34%`). On `7..9`-character clauses Sogou leads
+   Apple top-2 by `+1.57`, `+7.06`, and `+8.83 pp`. Compared to `sogou-v2` (which ran without the
+   downloaded `452.5 MB` model), full-pinyin character accuracy rises `+0.43 pp` (`86.24% →
+   86.67%`), `han_le_9` top-2 rises `+0.54 pp` (`71.92% → 72.46%`), `keys_gt_64` nearly doubles
+   (`6.79% → 12.96%`), and full-pinyin length mismatches drop from `154` to `55`.
+2. **The 9→10 character cloud cliff is inherent to Sogou macOS 6.25.3**, not an artifact of
+   missing local models: even with all three subsystems verified live, Sogou's cloud slot-#2 gain
+   still drops from `+10.03 pp` at 9 chars to `+0.00 pp` at 10 chars (`73.75% → 52.16%`,
+   `-21.59 pp`), leaving Sogou `-14.84 pp` behind Apple on `han_ge_10` (`36.98%` vs `51.83%`).
+   Fresh macOS 26.6.2 Apple Pinyin reproduces the September scores within `0.14 pp` (`59.96 /
+   11.64 / 18.81%` vs `60.10 / 11.64 / 18.77%`) while `--max-chunk-keys 90` reduces its full
+   length mismatches from `31` to `19`.
+3. **Against the shipping Phase 3 student (`p3-s6-anchor33`, `9,714` chars, `#282` word arcs,
+   Core ML ANE)**:
+   - With **context off** (`71.04 / 19.13 / 30.27%`), `p3-s6-anchor33` leads fresh macOS 26.6.2
+     Apple Pinyin top-1 by **`+11.08 / +7.49 / +11.46 pp`** (and Apple first-page-5 by
+     `+7.78 / +5.90 / +9.80 pp`) and leads three-component Sogou 6.25.3 top-2 by
+     **`+13.27 / +9.78 / +15.09 pp`**.
+   - With **context on** (`77.94 / 32.71 / 41.98%`), the lead widens to
+     **`+17.98 / +21.07 / +23.17 pp`** over Apple Pinyin top-1 and
+     **`+20.17 / +23.36 / +26.80 pp`** over three-component Sogou 6.25.3 top-2 — exceeding even
+     Sogou's `han_le_9` cloud top-2 (`72.46%`) by `+5.48 pp` across the full `eval3` test set.
+
+Journals and official `mlime eval gui` JSON reports live under `data/gui/cal371-26.6.2/` (SHA-256
+of the six journals):
+
+- Apple `26.6.2`: `3ca85048e8b59e9c3a28c5361bb97e0dad536bf7c86df27550b0e1c315dad918` (full),
+  `9712a6e5f010fbd1ebaab966de11495b5d496cccac528fe4578da6086a90de67` (abbreviated),
+  `ae44cddf18bcbfffa51ae609f2120ff0edd7de8a8616dacbbb78bbd1bf307c18` (mixed).
+- Sogou `6.25.3.12008` (3-comp): `8f029594d24068089939a90cd4331bde592cfdcd2d4bd3a4bd8b4b8a281132d0`
+  (full), `1295a1c7a0c070bb496e8fb4b5a09f2d68c39bda98615a5313d999ff8f6d070d` (abbreviated),
+  `73293f809772fc242e81a068f7c0a5fe9b0002f0f135ac1fd3d7db6fc8a596de` (mixed).
 
 ## Reproduce
 
